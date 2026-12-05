@@ -18,6 +18,15 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(lanes(["server/api.py"]), all_lanes)
         self.assertEqual(lanes([], full=True), all_lanes)
 
+    def test_delivery(self):
+        delivery = scope["delivery"]
+        self.assertFalse(delivery(["mobile/lib/capture.dart", "admin/src/main.tsx"]))
+        self.assertFalse(delivery([".github/workflows/ci.yml"]))
+        self.assertTrue(delivery(["mobile/android/app/build.gradle.kts"]))
+        self.assertTrue(delivery(["mobile/pubspec.lock"]))
+        self.assertTrue(delivery(["worker/package-lock.json"]))
+        self.assertTrue(delivery([], full=True))
+
     def test_promotion(self):
         allow = scope["promotion_allowed"]
         repo = "example/mobilegs"

@@ -73,3 +73,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0003-repo-review-instantiated-per-project](0003-repo-review-instantiated-per-project.md)
 - [0004-independent-compute-workers](0004-independent-compute-workers.md)
 - [0005-sensor-guided-capture](0005-sensor-guided-capture.md)
+- [0006-fast-and-slow-ci](0006-fast-and-slow-ci.md)

@@ -1,4 +1,4 @@
-"""Select independent CI lanes. A main promotion always checks every component."""
+"""Select fast CI lanes and the slow delivery build. A main promotion runs everything."""
 
 import json
 import os
@@ -6,6 +6,15 @@ import subprocess
 from pathlib import Path
 
 LANES = {"backend", "admin", "mobile"}
+# Breakage here only shows in a release build or a converter install.
+PACKAGING = (
+    "mobile/android/",
+    "mobile/pubspec.",
+    "worker/package",
+    ".github/workflows/delivery.yml",
+    "scripts/ci-",
+    "Makefile",
+)
 
 
 def lanes(paths, full=False):
@@ -38,6 +47,10 @@ def lanes(paths, full=False):
     return result
 
 
+def delivery(paths, full=False):
+    return full or any(path.startswith(PACKAGING) for path in paths)
+
+
 def promotion_allowed(pr, repository):
     if not pr or pr["base"]["ref"] != "main":
         return True
@@ -68,3 +81,4 @@ if __name__ == "__main__":
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         for lane in sorted(LANES):
             print(f"{lane}={str(lane in selected).lower()}", file=out)
+        print(f"delivery={str(delivery(files, full)).lower()}", file=out)
