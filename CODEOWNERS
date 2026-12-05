@@ -1,0 +1,8 @@
+# Module paths are separate review surfaces until named team owners exist.
+*          @WALKERKILLER
+/mobile/   @WALKERKILLER
+/admin/    @WALKERKILLER
+/server/   @WALKERKILLER
+/worker/   @WALKERKILLER
+/shared/   @WALKERKILLER
+/.github/  @WALKERKILLER

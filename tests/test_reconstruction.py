@@ -1,0 +1,274 @@
+import struct
+import time
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from PIL import Image
+import pytest
+from server import api
+from shared.protocol import ASSETS, database
+from worker import api as gpu
+from worker.pipeline import unpack, select
+
+
+@pytest.fixture
+def studio(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "ROOT", tmp_path / "api")
+    monkeypatch.setattr(gpu, "ROOT", tmp_path / "worker")
+    monkeypatch.setattr(api, "session_keys", {})
+    for role in ("ADMIN", "CLIENT", "WORKER"):
+        monkeypatch.setenv("MGS_" + role + "_KEY", role.lower())
+    api.initialize()
+    client = TestClient(api.app, headers={"Authorization": "Bearer client"})
+    admin = TestClient(api.app, headers={"Authorization": "Bearer admin"})
+    with TestClient(gpu.app, headers={"Authorization": "Bearer worker"}) as worker:
+        yield client, admin, worker
+
+
+def test_permissions_and_node(studio):
+    client, admin, _ = studio
+    assert client.get("/v1/admin/nodes").status_code == 401
+    assert admin.post("/v1/scenes", json={"name": "test"}).status_code == 401
+    for origin in (
+        "file:///gpu",
+        "http://gpu.example.org",
+        "https://user@gpu.example.org",
+        "https://gpu.example.org/path",
+    ):
+        assert (
+            admin.post(
+                "/v1/admin/nodes", json={"name": "node", "origin": origin}
+            ).status_code
+            == 422
+        )
+    result = admin.post(
+        "/v1/admin/nodes",
+        json={
+            "name": "A",
+            "origin": "https://gpu.example.org",
+            "credential": "session-only",
+        },
+    )
+    assert result.status_code == 201
+    assert "session-only" not in admin.get("/v1/admin/nodes").text
+    assert b"session-only" not in (api.ROOT / "state.sqlite").read_bytes()
+
+
+def test_rebuild_lifecycle(studio, monkeypatch):
+    from contextlib import nullcontext
+
+    client, admin, worker = studio
+    monkeypatch.setattr(api, "worker_client", lambda origin: nullcontext(worker))
+    monkeypatch.setattr(gpu.shutil, "which", lambda name: "/fixture")
+    seen = []
+
+    def engine(root, stage, method, budget):
+        paths = root / "raw"
+        unpack(root / "input.zip", paths)
+        seen.append((len(list(paths.iterdir())), method, budget))
+        stage("training")
+        if len(seen) == 1:
+            raise ValueError("invalid views")
+        for name in ASSETS:
+            (root / name).write_bytes(b"fixture")
+
+    monkeypatch.setattr(gpu, "reconstruct", engine)
+    id = client.post("/v1/scenes", json={"name": "test scene", "budget": 40}).json()[
+        "id"
+    ]
+    scene = "/v1/scenes/" + id
+    assert client.post(scene + "/submit").status_code == 422
+    for i in range(3):
+        assert client.put(scene + f"/media/{i}?ext=.jpg", content=b"fixture").is_success
+    assert client.post(scene + "/submit").json()["stage"] == "queued"
+    assert client.post(scene + "/submit").json()["stage"] == "queued"
+    assert client.put(scene + "/media/0?ext=.jpg", content=b"x").status_code == 409
+    assert client.get(scene + "/assets/scene.ply").status_code == 404
+    node = admin.post(
+        "/v1/admin/nodes", json={"name": "GPU", "origin": "http://localhost:9000"}
+    ).json()["id"]
+    assert admin.post("/v1/admin/nodes/" + node + "/probe").is_success
+
+    def until(stage):
+        for _ in range(80):
+            api.tick()
+            row = client.get("/v1/scenes").json()[0]
+            if row["stage"] == stage:
+                return row
+            time.sleep(0.015)
+        pytest.fail(f"expected {stage}")
+
+    assert until("failed")["error"]
+    assert client.post(scene + "/retry").is_success
+    until("ready")
+    assert seen == [(3, "diverse", 40)] * 2
+    assert client.get(scene + "/assets/scene.ply").content == b"fixture"
+    assert client.get("/v1/public/" + id).status_code == 404
+    public = client.put(scene + "/sharing?enabled=true").json()["path"]
+    assert client.get(public).is_success
+    assert client.put(scene + "/sharing?enabled=false").is_success
+    assert client.get(public).status_code == 404
+    assert client.patch(scene, json={"name": "renamed"}).is_success
+    api.initialize()
+    assert client.get("/v1/scenes").json()[0]["name"] == "renamed"
+    assert client.delete(scene).is_success
+    assert not (api.ROOT / id).exists()
+
+
+def test_recover_interrupted_worker(studio):
+    _, _, worker = studio
+    key = uuid4().hex
+    with database(gpu.ROOT) as db:
+        db.execute("INSERT INTO runs VALUES (?,?,NULL)", (key, "training"))
+    with TestClient(gpu.app):
+        pass
+    assert worker.get("/v1/runs/" + key).json()["stage"] == "failed"
+
+
+def test_selection_and_crop(tmp_path):
+    from server.crop import subset
+
+    paths = []
+    for i in range(6):
+        f = tmp_path / f"{i}.jpg"
+        Image.new("RGB", (40, 40), (i * 35, 25, 60)).save(f)
+        paths.append(f)
+    assert len(select(paths, 3, "uniform")) == 3
+    assert len(select(paths, 3, "diverse")) == 3
+    with pytest.raises(ValueError):
+        select([paths[0]] * 6, 3, "diverse")
+    header = b"ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nproperty float opacity\nend_header\n"
+    a = struct.pack("<4f", 0, 0, 0, 0.2)
+    b = struct.pack("<4f", 2, 2, 2, 0.7)
+    p = tmp_path / "src.ply"
+    p.write_bytes(header + a + b)
+    for invert, expected in ((False, a), (True, b)):
+        out = tmp_path / "out.ply"
+        assert subset(p, out, [-1] * 3, [1] * 3, invert) == 1
+        assert out.read_bytes() == header.replace(b"vertex 2", b"vertex 1") + expected
+
+
+def test_cancel_queued_attempt(studio):
+    client, _, _ = studio
+    scene = (
+        "/v1/scenes/" + client.post("/v1/scenes", json={"name": "cancel"}).json()["id"]
+    )
+    client.put(scene + "/media/0?ext=.mp4", content=b"fixture").raise_for_status()
+    client.post(scene + "/submit").raise_for_status()
+    client.post(scene + "/cancel").raise_for_status()
+    details = client.get(scene).json()
+    assert details["stage"] == "canceled" and details["assets"] == []
+    assert [s["stage"] for s in details["history"]] == ["queued", "canceled"]
+    client.post(scene + "/retry").raise_for_status()
+    assert client.get(scene).json()["stage"] == "queued"
+
+
+def test_missing_media_releases_node(studio, monkeypatch):
+    from contextlib import nullcontext
+
+    client, admin, worker = studio
+    monkeypatch.setattr(api, "worker_client", lambda origin: nullcontext(worker))
+    monkeypatch.setattr(gpu.shutil, "which", lambda name: "/fixture")
+    id = client.post("/v1/scenes", json={"name": "lost"}).json()["id"]
+    client.put(f"/v1/scenes/{id}/media/0?ext=.mp4", content=b"x").raise_for_status()
+    client.post(f"/v1/scenes/{id}/submit").raise_for_status()
+    (api.ROOT / id / "input.zip").unlink()
+    admin.post("/v1/admin/nodes", json={"name": "GPU", "origin": "http://localhost:9000"})
+    api.tick()
+    row = client.get(f"/v1/scenes/{id}").json()
+    assert row["stage"] == "failed" and "素材" in row["error"]
+
+
+def test_initial_view_from_registered_photo(tmp_path):
+    from worker.pipeline import scene_geometry
+
+    (tmp_path / "images.txt").write_text(
+        "3 1 0 0 0 -2 0 0 1 0002.jpg\n\n1 1 0 0 0 0 0 0 1 0000.jpg\n\n2 1 0 0 0 -1 0 0 1 0001.jpg\n\n"
+    )
+    (tmp_path / "cameras.txt").write_text("1 SIMPLE_RADIAL 800 600 300 400 300 0\n")
+    (tmp_path / "points3D.txt").write_text("1 1 0 5 0 0 0 0.2\n")
+    camera, sectors, error = scene_geometry(tmp_path)
+    assert camera == {"position": [-1, 0, 0], "target": [-1, 0, 5], "fov": 90}
+    assert sum(sectors) == 3 and error == 0.2
+
+
+def test_capture_limits_match_worker(studio):
+    from shared.protocol import IMAGE_TYPES, MAX_FILES, MIN_IMAGES
+
+    client, _, _ = studio
+    limits = client.get("/v1/scenes/capture-limits").json()
+    assert (set(limits["images"]), limits["max_files"], limits["min_images"]) == (
+        IMAGE_TYPES,
+        MAX_FILES,
+        MIN_IMAGES,
+    )
+
+
+def test_probe_names_missing_tools(studio, monkeypatch):
+    from contextlib import nullcontext
+
+    _, admin, worker = studio
+    monkeypatch.setattr(api, "worker_client", lambda origin: nullcontext(worker))
+    monkeypatch.setattr(
+        gpu.shutil, "which", lambda name: None if name == "colmap" else "/fixture"
+    )
+    node = admin.post(
+        "/v1/admin/nodes", json={"name": "GPU", "origin": "http://localhost:9000"}
+    ).json()["id"]
+    reply = admin.post(f"/v1/admin/nodes/{node}/probe")
+    assert reply.status_code == 502 and "colmap" in reply.json()["detail"]
+
+
+def test_live_preview_reaches_phones(studio, tmp_path):
+    import base64
+
+    import numpy as np
+
+    from worker import preview
+
+    client, _, worker = studio
+    text = tmp_path / "geometry"
+    text.mkdir()
+    (text / "images.txt").write_text(
+        "".join(
+            f"{i + 1} 1 0 0 0 {x} 0 0 1 {i:04}.jpg\n\n"
+            for i, x in enumerate([-1, 0, 1])
+        )
+    )
+    (text / "points3D.txt").write_text(
+        "1 0 0 5 255 0 0 0.2\n2 1 0 6 0 255 0 0.2\n3 0 1 5 0 0 255 0.2\n"
+    )
+    space, cameras, xyz, rgb = preview.frame(text)
+    cloud = preview.sparse_cloud(space, xyz, rgb)
+    assert [c[0] for c in cameras] == [0, 1, 2]
+    assert len(base64.b64decode(cloud["points"])) == 3 * preview.RECORD.itemsize
+    # A PLY still being written is skipped rather than half-read.
+    ply = tmp_path / "snapshot.ply"
+    names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity"]
+    names += ["scale_0", "scale_1", "scale_2"]
+    header = "ply\nformat binary_little_endian 1.0\nelement vertex 2\n"
+    header += "".join(f"property float {n}\n" for n in names) + "end_header\n"
+    body = np.zeros((2, len(names)), "<f4").tobytes()
+    ply.write_bytes(header.encode() + body[:-4])
+    assert preview.splat_cloud(space, ply) is None
+    ply.write_bytes(header.encode() + body)
+    assert preview.splat_cloud(space, ply)["splats"] == 2
+
+    key = uuid4().hex
+    with database(gpu.ROOT) as db:
+        db.execute("INSERT INTO runs VALUES (?,?,NULL)", (key, "poses"))
+    run = gpu.ROOT / key
+    run.mkdir()
+    preview.publish(run, cameras=cameras, kind="sparse", **cloud)
+    assert worker.get("/v1/runs/" + key).json()["preview"] == 1
+    scene = uuid4().hex
+    with database(api.ROOT) as db:
+        db.execute(
+            "INSERT INTO scenes(id,name,stage,run) VALUES (?,?,?,?)",
+            (scene, "live", "poses", key),
+        )
+    api.relay_preview(worker, "/v1/runs/" + key, api.ROOT / scene / key, 1)
+    assert client.get("/v1/scenes").json()[0]["preview"] == 1
+    relayed = client.get(f"/v1/scenes/{scene}/preview/preview.json").json()
+    assert relayed["count"] == 3 and relayed["kind"] == "sparse"
+    assert client.get(f"/v1/scenes/{scene}/preview/views.jpg").status_code == 404

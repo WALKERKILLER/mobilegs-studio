@@ -1,0 +1,11 @@
+.work/
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mobilegs/
+node_modules/
+dist/
+.env
+.env.*
+/target/

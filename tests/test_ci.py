@@ -1,0 +1,34 @@
+import runpy
+import unittest
+from pathlib import Path
+
+scope = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/ci-scope.py"))
+
+
+class ScopeTests(unittest.TestCase):
+    def test_lanes(self):
+        lanes = scope["lanes"]
+        all_lanes = scope["LANES"]
+        self.assertEqual(lanes(["docs/roadmap.md"]), set())
+        self.assertEqual(lanes(["admin/src/main.tsx"]), {"admin"})
+        self.assertEqual(
+            lanes(["mobile/pubspec.lock", "worker/pipeline.py"]), {"backend", "mobile"}
+        )
+        self.assertEqual(lanes(["worker/viewer-tools.js"]), {"backend", "mobile"})
+        self.assertEqual(lanes(["server/api.py"]), all_lanes)
+        self.assertEqual(lanes([], full=True), all_lanes)
+
+    def test_promotion(self):
+        allow = scope["promotion_allowed"]
+        repo = "example/mobilegs"
+
+        def source(branch, owner):
+            return {
+                "base": {"ref": "main"},
+                "head": {"ref": branch, "repo": {"full_name": owner}},
+            }
+
+        self.assertTrue(allow(source("dev", repo), repo))
+        self.assertFalse(allow(source("dev", "fork/mobilegs"), repo))
+        self.assertFalse(allow(source("feature/capture", repo), repo))
+        self.assertTrue(allow(None, repo))
