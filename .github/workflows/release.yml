@@ -29,7 +29,7 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: {name: 'candidate-${{ github.sha }}-${{ inputs.candidate }}', path: bundle}
-      - run: sdkmanager 'build-tools;36.0.0'
+      - run: bash scripts/android-build-tools.sh
       - name: Sign using the persistent Android identity
         env:
           KEYSTORE: ${{ secrets.ANDROID_RELEASE_PKCS12 }}
@@ -70,7 +70,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: inputs.action == 'draft'
         with: {name: 'signed-${{ github.sha }}-${{ inputs.candidate }}', path: bundle}
-      - run: sdkmanager 'build-tools;36.0.0'
+      - run: bash scripts/android-build-tools.sh
       - env:
           GH_TOKEN: ${{ github.token }}
           ACTION: ${{ inputs.action }}

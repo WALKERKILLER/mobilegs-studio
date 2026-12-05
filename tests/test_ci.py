@@ -26,6 +26,7 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(delivery(["mobile/pubspec.lock"]))
         self.assertTrue(delivery(["worker/package-lock.json"]))
         self.assertTrue(delivery(["scripts/package-services.sh"]))
+        self.assertTrue(delivery(["scripts/android-build-tools.sh"]))
         self.assertTrue(delivery([".github/workflows/release-candidate.yml"]))
         self.assertTrue(delivery([], full=True))
 
