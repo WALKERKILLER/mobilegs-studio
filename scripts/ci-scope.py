@@ -13,6 +13,7 @@ PACKAGING = (
     "worker/package",
     ".github/workflows/delivery.yml",
     ".github/workflows/release",
+    "scripts/android-build-tools.sh",
     "scripts/package-services.sh",
     "scripts/release.py",
     "scripts/ci-",
