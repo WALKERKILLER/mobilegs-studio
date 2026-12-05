@@ -12,6 +12,9 @@ PACKAGING = (
     "mobile/pubspec.",
     "worker/package",
     ".github/workflows/delivery.yml",
+    ".github/workflows/release",
+    "scripts/package-services.sh",
+    "scripts/release.py",
     "scripts/ci-",
     "Makefile",
 )
@@ -34,6 +37,8 @@ def lanes(paths, full=False):
             )
         ):
             return LANES
+        if path == "scripts/release.py":
+            result.add("backend")
         if path.startswith(
             ("server/", "worker/", "tests/", "experiments/", "requirements")
         ):

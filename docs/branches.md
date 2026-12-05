@@ -31,6 +31,8 @@ fix/viewer     ─┘
 
 新提交会取消同一 PR 的过时运行。两条流水线都会校验晋级来源，`main` 只接受本仓库 `dev` 发起的晋级。产物按提交 SHA 命名为 `mobilegs-demo-<sha>`，PR 运行保留 7 天，`main` 保留 90 天，通过 Actions 下载。真 GPU 和设备测评按[测试政策](testing.md)单独提供证据。
 
+真机安装、预发布和正式晋级按[发布与 Android 签名](release-policy.md)操作。
+
 ## 分支规则
 
 [integration.json](../.github/rulesets/integration.json) 覆盖 `dev` 和 `main`：必须走 PR，解决全部审查会话，通过 `integration-gate` 与 `delivery-gate`，禁止强推和删除。[promotion.json](../.github/rulesets/promotion.json) 只作用于 `main`，限定 merge commit，保持两个分支的共同历史。GitHub 默认对无法归属到已关联账号的提交额外要求一次审批，规则文件按远端实际值记录了这一项。请用已绑定 GitHub 账号的邮箱提交，否则单人仓库无人能批准。单人课程仓默认不要求第二位审批者；团队有了独立审查者后，可以提高审批人数。规则 JSON 存放在仓库中并不会自动生效，修改后要同步到远端，见下一节第 3 步。

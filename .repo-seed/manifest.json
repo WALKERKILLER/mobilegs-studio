@@ -41,6 +41,9 @@
       },
       "community": {
         "state": "enabled"
+      },
+      "release": {
+        "state": "enabled"
       }
     }
   },
@@ -66,21 +69,21 @@
     },
     {
       "path": "docs/architecture.md",
-      "sha256": "897251d68156f09b818fdbc71c4c156812321ba786d204c398125f8ce812eb12",
+      "sha256": "a1967896d9702af97fa5a7822409dafe854d807153ad746abcfab5c500308194",
       "category": "docs",
       "capability": "baseline",
       "userModified": true
     },
     {
       "path": "docs/development.md",
-      "sha256": "df1be879a8fbe952dcea58f885d676fa2d0f5339ba973b1d1bf60339771c75cf",
+      "sha256": "c50d1941955f640a1150cce7d70408b9afcfa3d00fdf6b493288c182e59b82b1",
       "category": "docs",
       "capability": "baseline",
       "userModified": true
     },
     {
       "path": "docs/testing.md",
-      "sha256": "8614161ac39e8136e32f541ba0b7d0924ae5562f3ea3291aaaa7b28b10d33b47",
+      "sha256": "249d9a62b98468207b25736103ad4dddf66ac8b97559cab276231b99a30b7ee6",
       "category": "docs",
       "capability": "baseline",
       "userModified": true
@@ -210,7 +213,7 @@
     },
     {
       "path": "docs/decisions/README.md",
-      "sha256": "493603a73c1a60fc02a65eacfb4608ff0b58564aef6cc55f4a0b14c32aebf95d",
+      "sha256": "819831cca00c0acb650c2679a9ac017844defae16641e205e0207b80ca0945d5",
       "category": "docs",
       "capability": "decisions",
       "userModified": true
@@ -265,7 +268,7 @@
     },
     {
       "path": ".github/workflows/ci.yml",
-      "sha256": "069b0797f516378eca6e7097c7e9249f4a4e18eb5dd793adb91d7cd3cc0ab322",
+      "sha256": "f8b5423a0ec14ab2a0bf2fd5d7eba2fcf66c807abac3781e2dd4cf384ef77d8b",
       "category": "github",
       "extension": "ci",
       "capability": "ci",
@@ -293,6 +296,21 @@
       "extension": "codeowners",
       "capability": "codeowners",
       "userModified": true
+    },
+    {
+      "path": "docs/release-policy.md",
+      "sha256": "f5e062b3a6b2f85dd393604e3b0cda1f9d477102990f74b019f9d4767aa9d47c",
+      "category": "docs",
+      "extension": "release",
+      "capability": "release",
+      "userModified": true
+    },
+    {
+      "path": "scripts/verify-commit-msg.mjs",
+      "sha256": "20bdaa297962e323234984e41d24267c59de7d697a1f9eaa4287618b15330fde",
+      "category": "gate",
+      "extension": "release",
+      "capability": "release"
     }
   ],
   "artifactPolicy": {
