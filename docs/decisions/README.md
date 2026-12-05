@@ -74,3 +74,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0004-independent-compute-workers](0004-independent-compute-workers.md)
 - [0005-sensor-guided-capture](0005-sensor-guided-capture.md)
 - [0006-fast-and-slow-ci](0006-fast-and-slow-ci.md)
+- [0007-promote-signed-release-assets](0007-promote-signed-release-assets.md)

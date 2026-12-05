@@ -1,0 +1,78 @@
+name: Release MobileGS Studio
+on:
+  workflow_dispatch:
+    inputs:
+      action: {type: choice, description: Release operation, options: [draft, prerelease, stable], required: true}
+      candidate: {type: string, description: 'Tested RC tag, e.g. v0.1.0-rc.2', required: true}
+permissions:
+  contents: read
+concurrency:
+  group: mobilegs-release
+  cancel-in-progress: false
+jobs:
+  invalid-branch:
+    if: (inputs.action == 'stable' && github.ref != 'refs/heads/main') || (inputs.action != 'stable' && github.ref != 'refs/heads/dev')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Select dev for a candidate or main for a stable release.' >&2; exit 1
+  build:
+    if: inputs.action == 'draft' && github.ref == 'refs/heads/dev'
+    uses: ./.github/workflows/release-candidate.yml
+    with: {candidate: '${{ inputs.candidate }}'}
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: mobile-release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: {name: 'candidate-${{ github.sha }}-${{ inputs.candidate }}', path: bundle}
+      - run: sdkmanager 'build-tools;36.0.0'
+      - name: Sign using the persistent Android identity
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_RELEASE_PKCS12 }}
+          PASSWORD: ${{ secrets.ANDROID_RELEASE_PASSWORD }}
+          PIN: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$(cat bundle/SOURCE_COMMIT)"
+          test "$PIN" = "$(cat mobile/android/release-cert.sha256)"
+          umask 077
+          store=$(mktemp "$RUNNER_TEMP/mobilegs.XXXXXXXX")
+          trap 'rm -f "$store"' EXIT
+          printf %s "$KEYSTORE" | base64 --decode > "$store"
+          for apk in bundle/*.apk; do
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$store" --ks-key-alias mobilegs --ks-pass env:PASSWORD --v4-signing-enabled false "$apk"
+          done
+      - name: Verify each signed APK before handoff
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          (cd bundle && sha256sum -- *.apk console.tar.gz services.tar.gz > SHA256SUMS)
+          python scripts/release.py verify "$CANDIDATE" --assets bundle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: {name: 'signed-${{ github.sha }}-${{ inputs.candidate }}', path: bundle, if-no-files-found: error, retention-days: 7, overwrite: true}
+  publish:
+    needs: sign
+    if: >-
+      always() && !cancelled() &&
+      ((inputs.action == 'draft' && github.ref == 'refs/heads/dev' && needs.sign.result == 'success') ||
+      (inputs.action == 'prerelease' && github.ref == 'refs/heads/dev') ||
+      (inputs.action == 'stable' && github.ref == 'refs/heads/main'))
+    permissions: {contents: write, checks: read}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.action == 'draft'
+        with: {name: 'signed-${{ github.sha }}-${{ inputs.candidate }}', path: bundle}
+      - run: sdkmanager 'build-tools;36.0.0'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ inputs.action }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: python scripts/release.py "$ACTION" "$CANDIDATE" --assets bundle
