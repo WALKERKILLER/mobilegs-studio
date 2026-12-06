@@ -340,10 +340,10 @@ def test_match_features_and_brush_options(tmp_path, monkeypatch):
         "MGS_REFINE_EVERY",
     ):
         monkeypatch.delenv(name, raising=False)
-    assert pipeline.DEFAULT_STEPS == 15000
+    assert pipeline.DEFAULT_STEPS == 5000
     args, cfg = pipeline.brush_options(pipeline.DEFAULT_STEPS, 64, 1000, tmp_path)
     assert cfg == {
-        "steps": 15000,
+        "steps": 5000,
         "max_resolution": 1200,
         "max_splats": 500000,
         "opac_loss_weight": None,
@@ -423,7 +423,9 @@ def test_pup_pruning_replaces_scene(tmp_path, monkeypatch):
         assert (scene / "sparse" / "0" / "images.bin").is_file()
         assert (scene / "images").is_dir()
         assert start.parent.name == "iteration_30000" and start.is_file()
-        out = Path(flag["-m"]) / "point_cloud" / "iteration_35000" / "point_cloud.ply"
+        end = flag["--save_iterations"]
+        assert end == 31000  # PUP resumes at 30000 and fine-tunes 1000 steps
+        out = Path(flag["-m"]) / "point_cloud" / f"iteration_{end}" / "point_cloud.ply"
         out.parent.mkdir(parents=True)
         ply(out, 200)
 
@@ -433,7 +435,7 @@ def test_pup_pruning_replaces_scene(tmp_path, monkeypatch):
     monkeypatch.delenv("MGS_PUP_PERCENT", raising=False)
 
     result = pipeline.prune_with_pup(root, dataset)
-    assert result == {"method": "pup", "percent": 0.8, "finetune_steps": 5000, "splats_before": 1000}
+    assert result == {"method": "pup", "percent": 0.8, "finetune_steps": 1000, "splats_before": 1000}
     assert pipeline.ply_vertex_count(root / "scene.ply") == 200
     assert not (root / "pruning").exists()
     assert calls[0][1] == repo / "prune_finetune.py"
@@ -441,6 +443,19 @@ def test_pup_pruning_replaces_scene(tmp_path, monkeypatch):
     monkeypatch.delenv("MGS_PUP_DIR")
     with pytest.raises(ValueError):
         pipeline.prune_with_pup(root, dataset)
+
+
+def test_pruned_scenes_train_longer(monkeypatch):
+    from worker import pipeline
+
+    monkeypatch.delenv("MGS_STEPS", raising=False)
+    monkeypatch.delenv("MGS_PRUNE_STEPS", raising=False)
+    assert pipeline.training_steps(prune=False) == 5000
+    assert pipeline.training_steps(prune=True) == 15000
+    monkeypatch.setenv("MGS_STEPS", "7000")
+    monkeypatch.setenv("MGS_PRUNE_STEPS", "20000")
+    assert pipeline.training_steps(prune=False) == 7000
+    assert pipeline.training_steps(prune=True) == 20000
 
 
 def test_keep_runs_debug_switch(studio, monkeypatch):

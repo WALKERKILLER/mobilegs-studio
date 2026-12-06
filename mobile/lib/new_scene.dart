@@ -196,8 +196,8 @@ class _NewSceneState extends State<NewScene> {
                         contentPadding: EdgeInsets.zero,
                         title: const Text('剪枝精简'),
                         subtitle: const Text(
-                          '去掉约八成贡献最小的高斯点，模型更小、手机上更流畅。'
-                          '重建多花约 10 分钟。',
+                          '训练得更久，再去掉约八成贡献最小的高斯点：漂浮物更少、'
+                          '模型更小。重建多花约 4 分钟。',
                         ),
                       ),
                       const SizedBox(height: 24),

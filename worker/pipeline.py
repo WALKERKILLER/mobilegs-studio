@@ -19,7 +19,7 @@ from worker import preview
 
 cancel_file = ContextVar("cancel_file", default=None)
 LONG_EDGE = 1600
-DEFAULT_STEPS = 15000
+DEFAULT_STEPS = 5000
 
 
 def same_dimensions(images):
@@ -360,9 +360,21 @@ def pup_tool():
     return None
 
 
-# PUP's learning-rate schedule assumes it resumes a 30k-step Inria model and fine-tunes 5k steps.
+# PUP's learning-rate schedule assumes it resumes a 30k-step Inria model. The paper fine-tunes
+# 5k steps; on the water-dispenser orbit 1k steps looked the same and cut the stage from 576 s
+# to 112 s.
 PUP_START = 30000
-PUP_FINETUNE = 5000
+PUP_FINETUNE = 1000
+# Pruning needs a dense model to choose from: 80 % of a 5k-step model (46k splats) left dark
+# shards, while 80 % of a 15k-step model (153k splats) removed the floaters.
+PRUNED_SCENE_STEPS = 15000
+
+
+def training_steps(prune):
+    """Brush steps for a scene: short by default, longer when the scene will be pruned afterwards."""
+    if prune:
+        return int(os.getenv("MGS_PRUNE_STEPS", str(PRUNED_SCENE_STEPS)))
+    return int(os.getenv("MGS_STEPS", str(DEFAULT_STEPS)))
 
 
 def prune_with_pup(root, dataset):
@@ -571,7 +583,7 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=(), prune=Fal
         "COLMAP",
     )
     progress("training")
-    steps = int(os.getenv("MGS_STEPS", str(DEFAULT_STEPS)))
+    steps = training_steps(prune)
     trainer = os.getenv("MGS_TRAINER", "brush")
     quality = None
     if trainer == "splatfacto":
