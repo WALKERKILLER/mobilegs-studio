@@ -35,7 +35,7 @@ from shared.protocol import (
 
 ROOT = Path(os.getenv("MGS_API_DIR", ".mobilegs/api")).resolve()
 session_keys: dict[str, str] = {}
-PUBLIC_FIELDS = "id,name,stage,error,method,budget,created"
+PUBLIC_FIELDS = "id,name,stage,error,method,budget,prune,created"
 
 
 class Name(BaseModel):
@@ -52,6 +52,8 @@ class Name(BaseModel):
 class Scene(Name):
     method: Literal["uniform", "sharp", "novel", "diverse"] = "diverse"
     budget: int = Field(default=80, ge=3, le=120)
+    # Post-training pruning: a smaller model for phones at the cost of extra node time.
+    prune: bool = False
 
 
 class Node(Name):
@@ -89,13 +91,17 @@ def initialize():
         db.executescript("""PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,name TEXT,origin TEXT UNIQUE,enabled INTEGER);
             CREATE TABLE IF NOT EXISTS scenes(id TEXT PRIMARY KEY,name TEXT,stage TEXT,error TEXT,method TEXT,budget INTEGER,
-            created TEXT DEFAULT CURRENT_TIMESTAMP,run TEXT,node TEXT REFERENCES nodes(id));
+            prune INTEGER NOT NULL DEFAULT 0,created TEXT DEFAULT CURRENT_TIMESTAMP,run TEXT,node TEXT REFERENCES nodes(id));
             CREATE TABLE IF NOT EXISTS history(id TEXT,run TEXT,stage TEXT,at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE TRIGGER IF NOT EXISTS stages AFTER UPDATE OF stage ON scenes WHEN OLD.stage != NEW.stage BEGIN
                 INSERT INTO history(id,run,stage) VALUES (NEW.id,NEW.run,NEW.stage); END;
             CREATE TABLE IF NOT EXISTS published(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS cleanup(origin TEXT,run TEXT PRIMARY KEY);
         """)
+        # Databases created before the pruning option keep working without it.
+        columns = {c["name"] for c in db.execute("PRAGMA table_info(scenes)")}
+        if "prune" not in columns:
+            db.execute("ALTER TABLE scenes ADD COLUMN prune INTEGER NOT NULL DEFAULT 0")
 
 
 def scene(db, key):
@@ -197,7 +203,11 @@ def tick():
                     with (root / "input.zip").open("rb") as media:
                         result = client.put(
                             url,
-                            params={"budget": row["budget"], "method": row["method"]},
+                            params={
+                                "budget": row["budget"],
+                                "method": row["method"],
+                                "prune": bool(row["prune"]),
+                            },
                             content=media,
                         )
                     if result.status_code == 409:
@@ -324,6 +334,7 @@ def capture_limits():
 
 def public(row):
     result = {k: row[k] for k in PUBLIC_FIELDS.split(",")}
+    result["prune"] = bool(result["prune"])
     if row["run"] and row["stage"] not in FINISHED:
         result["preview"] = preview_revision(ROOT / row["id"] / row["run"])
     return result
@@ -346,8 +357,8 @@ def create(body: Scene):
     key = uuid4().hex
     with database(ROOT) as db:
         db.execute(
-            "INSERT INTO scenes(id,name,stage,method,budget) VALUES (?,?,'draft',?,?)",
-            (key, body.name, body.method, body.budget),
+            "INSERT INTO scenes(id,name,stage,method,budget,prune) VALUES (?,?,'draft',?,?,?)",
+            (key, body.name, body.method, body.budget, body.prune),
         )
     return {"id": key}
 

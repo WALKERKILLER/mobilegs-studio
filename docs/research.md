@@ -33,6 +33,37 @@ Sceaux Castle 的 11 张照片由 Pierre Moulon 拍摄。一次经真实 HTTP �
 
 用这组公开照片编码的测试 MP4 另走了一次手机上传流程。Android 系统文件选择器选中视频后，客户端上传、服务派发、Worker 从 44 个候选帧中选取 11 帧并配准 11 帧，180 步训练和打包共 15.64 秒，随后在原客户端打开结果。这个视频用于复核解码、去重和手机交互；实拍物体与室内场景的质量验收需要独立采集。
 
+## Brush 留出消融
+
+使用 `experiments/brush_ablation.py` 可在不安装 Nerfstudio 的情况下，直接调用 Brush v0.3.0 的 `--eval-split-every 8` 与 `--eval-every` 对同一份素材做单变量消融（位姿配准与训练超参数）。下面记录 44.78 秒 4K 60 fps 椅子环绕视频（`budget=80`、`method=diverse`、RTX 5060 Laptop GPU）的实测对照，默认参数的取舍见[决策 0008](decisions/0008-pose-and-brush-training-defaults.md)。
+
+```sh
+.venv/bin/python -m experiments.brush_ablation captures/chair.zip trials/chair-ablation --suite all
+```
+
+| 阶段 / 实验组 | 关键变量 | 配准 / 留出图 | 训练耗时 s | Splat 数 | PSNR | SSIM |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `pose_baseline` | `single_camera=False`, `sequential` | 42/80（2 个模型，6 留出） | 111.36 | 24,781 | 24.89 | 0.8459 |
+| `pose_single_cam` | `single_camera=True`, `sequential` | 42/80（2 个模型，6 留出） | 85.58 | 24,792 | 25.13 | 0.8474 |
+| `pose_exhaustive` | `single_camera=True`, `exhaustive` | 80/80（1 个模型，10 留出） | 90.02 | 44,622 | 23.36 | 0.8484 |
+| `res_1600` | `--max-resolution 1600`（5000 步） | 80/80（10 留出） | 143.89 | 43,324 | 23.45 | 0.8589 |
+| `refine_frames` | `--refine-every 80`（5000 步） | 80/80（10 留出） | 150.98 | 388,909 | 23.61 | 0.8643 |
+| `opac_1e-8` | `--opac-loss-weight 1e-8`（5000 步） | 80/80（10 留出） | 89.32 | 44,200 | 23.28 | 0.8469 |
+| `opac_1e-7` | `--opac-loss-weight 1e-7`（5000 步） | 80/80（10 留出） | 91.63 | 40,564 | 23.14 | 0.8442 |
+| `opac_1e-5` | `--opac-loss-weight 1e-5`（5000 步） | 80/80（10 留出） | 79.93 | 8,937 | 20.73 | 0.7874 |
+| `steps_15000` | `--total-steps 15000`（1200 px） | 80/80（10 留出） | 375.48 | 374,043 | 24.77 | 0.8765 |
+| `combined_15k` | `--total-steps 15000 --max-resolution 1600` | 80/80（10 留出） | 567.47 | 378,065 | 24.57 | 0.8767 |
+| `steps_30000` | `--total-steps 30000`（1200 px） | 80/80（10 留出） | 811.54 | 362,279 | 25.25 | 0.8787 |
+
+另一段 26.59 秒的手机饮水机环绕视频（`budget=120`、`method=diverse`）检验了视频选帧预算。曾经试过按每秒 2 个视角封顶，这段视频因此只剩 52 个视角，留出 PSNR 比原流程低 2.3 dB，该上限已撤销。`before` 与两组 `fixed` 使用相同的 117 个入选视角和 15 张留出图；`after` 只有 52 个视角、7 张留出图。
+
+| 实验组 | 视角 | 内参 / 匹配 | 位姿 s | 步数 | 训练 s | Splat 数 | PSNR | SSIM |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `before` | 117 | 逐图 / 顺序 | 124.69 | 5000 | 106.17 | 35,958 | 29.90 | 0.9416 |
+| `after`（每秒 2 视角上限） | 52 | 共用 / 穷举 | 172.62 | 15000 | 388.83 | 103,119 | 27.60 | 0.9088 |
+| `fixed` | 117 | 共用 / 穷举 | 678.02 | 5000 | 131.82 | 46,062 | 30.44 | 0.9455 |
+| `fixed` | 117 | 共用 / 穷举 | 678.02 | 15000 | 485.84 | 153,198 | 32.57 | 0.9562 |
+
 ## 手机渲染测量
 
 在应用查看器的分享菜单选「测评渲染性能」，或在离线 HTML 的「查看」工具栏点「测评 120 帧」。查看器按同一动画轨迹采样，报告平均 FPS、p95 帧间隔、实际画布尺寸和渲染质量，并导出 JSON 记录。`first_viewer_frame_ms` 从本地 HTML 导航计到首个模型画面，排除了手机从 API 下载资产的时间。对每种机型和画质分别重复，并注明冷启动、已缓存资产或首次下载。Android 可在测试期间定期读取 `adb shell dumpsys meminfo dev.mobilegs.mobilegs` 的 TOTAL PSS，单独记录应用进程采样峰值和采样间隔；该值不包含独立的 WebView 渲染进程。
@@ -55,7 +86,7 @@ Sceaux Castle 的 11 张照片由 Pierre Moulon 拍摄。一次经真实 HTTP �
 ## 参考依据
 
 - Kerbl 等的 3DGS 从标定产生的稀疏点初始化，优化各向异性 Gaussian 并进行可见性排序渲染。课程评估应直接比较同一留出视角的渲染和原图。[SIGGRAPH 2023 原论文与代码](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/)
-- COLMAP 的命令行可分别运行特征提取、匹配、稀疏建图和去畸变。分开记录阶段可区别位姿失败和训练失败。视频帧按时间命名，使用带回环检测的顺序匹配；无序照片集使用穷举匹配。[COLMAP CLI](https://colmap.github.io/cli.html) · [匹配方式](https://colmap.github.io/tutorial.html)
+- COLMAP 的命令行可分别运行特征提取、匹配、稀疏建图和去畸变。分开记录阶段可区别位姿失败和训练失败。同尺寸画面通过 `--ImageReader.single_camera 1` 共用内参，Worker 默认使用穷举匹配以在无词袋文件时完成闭环配准，可通过环境变量切回顺序匹配；取舍见[决策 0008](decisions/0008-pose-and-brush-training-defaults.md)。[COLMAP CLI](https://colmap.github.io/cli.html) · [匹配方式](https://colmap.github.io/tutorial.html)
 - Splatfacto 的 CUDA 路线提供 Nerfstudio 评估和 Gaussian 导出。Brush 提供另一条可复现的 GPU 训练路径。[Splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html) · [ns-eval](https://docs.nerf.studio/reference/cli/ns_eval.html) · [Brush](https://github.com/ArthurBrussee/brush)
 - 单文件 SOG、独立查看器和 Streamed SOG 的交付形态不同。当前两档完整资产可以离线打开；大场景的分块、网络耗时和手机内存应另做对照。[SplatTransform](https://github.com/playcanvas/splat-transform) · [SuperSplat Viewer](https://github.com/playcanvas/supersplat-viewer)
 - Mobile-GS 把三阶球谐蒸馏为一阶，结合无排序渲染和量化，在 Snapdragon 8 Gen 3 上报告 116 FPS。流畅档据此只保留一阶球谐，但没有做蒸馏，画质损失需用留出视角测量。[arXiv 2603.11531](https://arxiv.org/abs/2603.11531)

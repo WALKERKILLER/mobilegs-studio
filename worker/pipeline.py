@@ -19,6 +19,78 @@ from worker import preview
 
 cancel_file = ContextVar("cancel_file", default=None)
 LONG_EDGE = 1600
+DEFAULT_STEPS = 15000
+
+
+def same_dimensions(images):
+    """Return True when saved views exist and share identical pixel dimensions."""
+    sizes = set()
+    for path in sorted(Path(images).glob("*.jpg")):
+        with Image.open(path) as im:
+            sizes.add(im.size)
+            if len(sizes) > 1:
+                return False
+    return len(sizes) == 1
+
+
+def ply_vertex_count(path):
+    """Read the PLY vertex count from its header without loading splat payloads."""
+    with Path(path).open("rb") as f:
+        header = b""
+        while not header.endswith(b"end_header\n"):
+            line = f.readline()
+            if not line:
+                break
+            header += line
+    match = re.search(rb"element vertex (\d+)", header)
+    return int(match.group(1)) if match else 0
+
+
+def brush_options(steps, registered, export_every, snapshots):
+    """Build Brush CLI arguments and record effective training overrides."""
+    max_resolution = int(os.getenv("MGS_MAX_RESOLUTION", "1200"))
+    max_splats = int(os.getenv("MGS_MAX_SPLATS", "500000"))
+    opac_raw = (os.getenv("MGS_OPAC_LOSS_WEIGHT") or "").strip()
+    opac_loss_weight = float(opac_raw) if opac_raw else None
+    refine_raw = (os.getenv("MGS_REFINE_EVERY") or "").strip()
+    if refine_raw.lower() == "auto":
+        refine_every = max(50, registered)
+    elif refine_raw:
+        refine_every = int(refine_raw)
+    else:
+        refine_every = None
+    args = [
+        "--total-steps",
+        steps,
+        "--seed",
+        42,
+        "--max-splats",
+        max_splats,
+        "--max-resolution",
+        max_resolution,
+    ]
+    if opac_loss_weight is not None:
+        args.extend(["--opac-loss-weight", opac_loss_weight])
+    if refine_every is not None:
+        args.extend(["--refine-every", refine_every])
+    args.extend(
+        [
+            "--export-every",
+            export_every,
+            "--export-path",
+            snapshots,
+            "--export-name",
+            "snapshot_{iter}.ply",
+        ]
+    )
+    config = {
+        "steps": steps,
+        "max_resolution": max_resolution,
+        "max_splats": max_splats,
+        "opac_loss_weight": opac_loss_weight,
+        "refine_every": refine_every,
+    }
+    return args, config
 
 
 def splat_transform():
@@ -205,7 +277,13 @@ def scene_geometry(text):
 
 
 def extract_frames(clip, target, budget):
-    """Decode about three candidates per budgeted view, evenly spaced over the clip."""
+    """Decode about three candidates per budgeted view, evenly spaced over the clip.
+
+    Returns the clip duration in seconds. The view budget is not capped by clip length:
+    a 26.6 s water-dispenser orbit capped at two views per second (52 instead of 117
+    views) reconstructed visibly worse. Near-duplicate frames are already skipped by
+    `select`.
+    """
     duration = float(
         subprocess.check_output(
             [
@@ -240,18 +318,24 @@ def extract_frames(clip, target, budget):
         clip,
         "-an",
         "-vf",
-        f"fps={min(12, 3 * budget / duration):.5f},scale={LONG_EDGE}:{LONG_EDGE}:force_original_aspect_ratio=decrease",
+        (
+            f"fps={min(12, 3 * budget / duration):.5f},"
+            f"scale=min({LONG_EDGE}\\,iw):min({LONG_EDGE}\\,ih):force_original_aspect_ratio=decrease"
+        ),
         "-frames:v",
         budget * 3,
         target / "%04d.jpg",
         timeout=300,
     )
+    return duration
 
 
-def match_features(db, images, ordered):
-    # Video frames keep capture order, so near and power-of-two neighbours cover an orbit with a
-    # fraction of the exhaustive pairs. Photo order from a picker is arbitrary.
-    run(
+def match_features(db, images, *, single_camera=True, matcher="exhaustive"):
+    if matcher not in ("exhaustive", "sequential"):
+        raise ValueError("无效的匹配器")
+    # Sharing intrinsics across same-sized frames and matching all pairs avoids
+    # loop-closure drift without requiring an external vocabulary tree.
+    args = [
         "colmap",
         "feature_extractor",
         "--database_path",
@@ -260,21 +344,101 @@ def match_features(db, images, ordered):
         images,
         "--ImageReader.camera_model",
         "SIMPLE_RADIAL",
+    ]
+    if single_camera:
+        args.extend(["--ImageReader.single_camera", "1"])
+    run(*args)
+    run("colmap", f"{matcher}_matcher", "--database_path", db)
+
+
+def pup_tool():
+    """Return the PUP-3DGS checkout and its CUDA Python when this node can prune."""
+    repo = Path(os.getenv("MGS_PUP_DIR", ""))
+    python = shutil.which(os.getenv("MGS_PUP_PYTHON", "python"))
+    if os.getenv("MGS_PUP_DIR") and (repo / "prune_finetune.py").is_file() and python:
+        return repo, python
+    return None
+
+
+# PUP's learning-rate schedule assumes it resumes a 30k-step Inria model and fine-tunes 5k steps.
+PUP_START = 30000
+PUP_FINETUNE = 5000
+
+
+def prune_with_pup(root, dataset):
+    """Prune scene.ply by PUP-3DGS Fisher sensitivity, then fine-tune the survivors on the training views.
+
+    PUP-3DGS (Hanson et al., CVPR 2025) is Inria non-commercial software, so the worker only calls
+    its CLI from an external checkout and never vendors its code.
+    """
+    tool = pup_tool()
+    if not tool:
+        raise ValueError("这个节点没有配置剪枝：需要 MGS_PUP_DIR 和 MGS_PUP_PYTHON")
+    repo, python = tool
+    percent = float(os.getenv("MGS_PUP_PERCENT", "0.8"))
+    work = root / "pruning"
+    # PUP reads the COLMAP model from sparse/0; the undistorted dataset keeps it in sparse/.
+    scene = work / "scene"
+    (scene / "sparse").mkdir(parents=True)
+    (scene / "images").symlink_to(dataset / "images")
+    shutil.copytree(dataset / "sparse", scene / "sparse" / "0")
+    # PUP parses its starting iteration from the iteration_N folder name.
+    start = work / "start" / "point_cloud" / f"iteration_{PUP_START}" / "point_cloud.ply"
+    start.parent.mkdir(parents=True)
+    shutil.copy(root / "scene.ply", start)
+    end = PUP_START + PUP_FINETUNE
+    model = work / "model"
+    run(
+        python,
+        repo / "prune_finetune.py",
+        "-s",
+        scene,
+        "-m",
+        model,
+        "--start_pointcloud",
+        start,
+        "--data_device",
+        "cpu",
+        "--prune_type",
+        "fisher",
+        "--prune_percent",
+        percent,
+        "--prune_iterations",
+        PUP_START + 1,
+        "--fisher_resolution",
+        4,
+        "--iterations",
+        end,
+        "--position_lr_max_steps",
+        end,
+        "--save_iterations",
+        end,
+        "--checkpoint_iterations",
+        0,
+        "--test_iterations",
+        0,
+        "--quiet",
+        cwd=repo,
     )
-    matcher = "sequential_matcher" if ordered else "exhaustive_matcher"
-    run("colmap", matcher, "--database_path", db)
+    before = ply_vertex_count(root / "scene.ply")
+    (model / "point_cloud" / f"iteration_{end}" / "point_cloud.ply").replace(root / "scene.ply")
+    shutil.rmtree(work)
+    return dict(method="pup", percent=percent, finetune_steps=PUP_FINETUNE, splats_before=before)
 
 
 def package(root, camera, trainer):
     """Write the SOG, a full and a mobile viewer, and pin the scene tools into both viewers."""
     tool = splat_transform()
+    # SOG encoding is superlinear in splat count on the CPU (153k splats: ~45 min vs ~10 s on a
+    # GPU adapter), so nodes with WebGPU should set MGS_SPLAT_GPU to an index from --list-gpus.
+    device = os.getenv("MGS_SPLAT_GPU", "cpu")
     ply = root / "scene.ply"
-    run(tool, "-g", "cpu", ply, root / "scene.sog")
-    run(tool, "-g", "cpu", root / "scene.sog", root / "viewer.html")
+    run(tool, "-g", device, ply, root / "scene.sog")
+    run(tool, "-g", device, root / "scene.sog", root / "viewer.html")
     # Phones are bandwidth-bound: first-order SH and error-weighted merging keep the silhouette
     # and base colour while cutting the per-splat payload.
     run(tool, ply, "-N", "-H", "1", "--decimate-adaptive", "35%", root / "lite.ply")
-    run(tool, "-g", "cpu", root / "lite.ply", root / "lite.html")
+    run(tool, "-g", device, root / "lite.ply", root / "lite.html")
     # Pin the standalone entry point so a converter upgrade cannot silently remove scene tools.
     entry = "createViewer({ container: document.body, settings, ...options });"
     tools = Path(__file__).with_name("viewer-tools.js").read_text()
@@ -290,7 +454,7 @@ def package(root, camera, trainer):
         viewer.write_text(html.replace(entry, tools + "\n" + start))
 
 
-def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
+def reconstruct(root, stage, method="diverse", budget=80, holdouts=(), prune=False):
     times = {}
     start = time.monotonic()
 
@@ -303,10 +467,11 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
     images = root / "images"
     images.mkdir()
     video = unpack(root / "input.zip", raw)
+    video_duration = None
     if video:
         clip = next(raw.iterdir())
         raw = root / "candidates"
-        extract_frames(clip, raw, budget)
+        video_duration = extract_frames(clip, raw, budget)
     paths = sorted(raw.iterdir())
     views = select(paths, budget, method)
     saved = []
@@ -324,7 +489,9 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
     db = root / "cameras.db"
     sparse = root / "sparse"
     sparse.mkdir()
-    match_features(db, images, ordered=video)
+    single_camera = same_dimensions(images)
+    matcher = os.getenv("MGS_MATCHER", "exhaustive")
+    match_features(db, images, single_camera=single_camera, matcher=matcher)
     run(
         "colmap",
         "mapper",
@@ -354,7 +521,7 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
             raise ValueError("留出视角评估需要 Splatfacto")
         for i, source in enumerate(holdouts):
             save_view(source, images / f"eval_{i:04}.jpg")
-        match_features(db, images, ordered=False)
+        match_features(db, images, single_camera=same_dimensions(images), matcher="exhaustive")
         fixed = root / "evaluation-map"
         fixed.mkdir()
         run(
@@ -404,7 +571,7 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
         "COLMAP",
     )
     progress("training")
-    steps = int(os.getenv("MGS_STEPS", "5000"))
+    steps = int(os.getenv("MGS_STEPS", str(DEFAULT_STEPS)))
     trainer = os.getenv("MGS_TRAINER", "brush")
     quality = None
     if trainer == "splatfacto":
@@ -481,23 +648,11 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
                 shown = step
                 preview.publish(root, kind="splats", step=step, steps=steps, **cloud)
 
+        brush_args, train_config = brush_options(steps, registered, every, snapshots)
         run(
             "brush_app",
             dataset,
-            "--total-steps",
-            steps,
-            "--seed",
-            42,
-            "--max-splats",
-            500000,
-            "--max-resolution",
-            1200,
-            "--export-every",
-            every,
-            "--export-path",
-            snapshots,
-            "--export-name",
-            "snapshot_{iter}.ply",
+            *brush_args,
             cwd=root,
             watch=show,
         )
@@ -506,8 +661,10 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
         shutil.rmtree(snapshots)
     else:
         raise ValueError("无效的训练器")
+    # The client chooses pruning per scene: smaller phone payloads for about ten more minutes.
+    pruning = prune_with_pup(root, dataset) if prune else None
     progress("packing")
-    if trainer != "brush":
+    if trainer != "brush" or pruning:
         cloud = preview.splat_cloud(space, root / "scene.ply")
         preview.publish(root, kind="splats", step=steps, steps=steps, **cloud)
     package(root, camera, trainer)
@@ -520,8 +677,16 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
                 registered=registered,
                 method=method,
                 budget=budget,
+                video_duration_s=round(video_duration, 2)
+                if video_duration is not None
+                else None,
+                single_camera=single_camera,
+                matcher=matcher,
+                sparse_models=len(models),
                 steps=steps,
                 trainer=trainer,
+                training=train_config if trainer == "brush" else None,
+                pruning=pruning,
                 selected_indices=[paths.index(v) for v in views],
                 reprojection_error_px=error,
                 orbit_sectors=sectors,
@@ -529,6 +694,7 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=()):
                 quality=quality,
                 seed=42,
                 elapsed=times,
+                splats=ply_vertex_count(root / "scene.ply"),
                 ply_bytes=(root / "scene.ply").stat().st_size,
                 sog_bytes=(root / "scene.sog").stat().st_size,
             )

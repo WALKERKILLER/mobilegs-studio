@@ -27,6 +27,7 @@ class _NewSceneState extends State<NewScene> {
   List<int>? sizes;
   String method = 'diverse';
   int budget = 80;
+  bool prune = false;
   double? progress;
   String? draft, selectionProblem, uploadProblem;
   Map? limits;
@@ -108,6 +109,7 @@ class _NewSceneState extends State<NewScene> {
         'name': title,
         'method': method,
         'budget': budget,
+        'prune': prune,
       }))['id'];
       await widget.api.upload(draft!, files, checked, (v) {
         if (mounted) setState(() => progress = v);
@@ -185,6 +187,17 @@ class _NewSceneState extends State<NewScene> {
                           itemWidth: (box.maxWidth - 10) / 3,
                           label: (n) => '$n 帧',
                           onChanged: (n) => set(() => budget = n),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      SwitchListTile(
+                        value: prune,
+                        onChanged: (v) => set(() => prune = v),
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('剪枝精简'),
+                        subtitle: const Text(
+                          '去掉约八成贡献最小的高斯点，模型更小、手机上更流畅。'
+                          '重建多花约 10 分钟。',
                         ),
                       ),
                       const SizedBox(height: 24),
@@ -394,7 +407,10 @@ class _NewSceneState extends State<NewScene> {
                         4,
                       ),
                       title: const Text('重建设置'),
-                      subtitle: Text('${methodNames[method]} · 最多 $budget 帧'),
+                      subtitle: Text(
+                        '${methodNames[method]} · 最多 $budget 帧'
+                        '${prune ? ' · 剪枝精简' : ''}',
+                      ),
                       trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: editSettings,
                     ),

@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 
+import 'package:camera/camera.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobilegs/capture.dart';
 import 'package:mobilegs/scan.dart';
 
 Luma texture(int shiftX, int shiftY) {
@@ -94,5 +96,29 @@ void main() {
     }
     expect(scan.gap(0), ScanTracker.sectors - 10);
     expect(scan.nearestGap(), 1);
+  });
+
+  test('capture resolution presets cycle 1080p -> 4K -> 720p', () {
+    expect(captureResolutions, [
+      ResolutionPreset.veryHigh,
+      ResolutionPreset.ultraHigh,
+      ResolutionPreset.high,
+    ]);
+    expect(
+      nextCaptureResolution(ResolutionPreset.veryHigh),
+      ResolutionPreset.ultraHigh,
+    );
+    expect(
+      nextCaptureResolution(ResolutionPreset.ultraHigh),
+      ResolutionPreset.high,
+    );
+    expect(
+      nextCaptureResolution(ResolutionPreset.high),
+      ResolutionPreset.veryHigh,
+    );
+    expect(captureResolutionLabel(ResolutionPreset.veryHigh), '1080p');
+    expect(captureResolutionLabel(ResolutionPreset.ultraHigh), '4K');
+    expect(captureResolutionLabel(ResolutionPreset.high), '720p');
+    expect(captureResolutionLabel(ResolutionPreset.medium), '标清');
   });
 }

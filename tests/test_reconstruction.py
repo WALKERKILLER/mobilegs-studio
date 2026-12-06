@@ -1,5 +1,7 @@
 import struct
+import sys
 import time
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -62,10 +64,10 @@ def test_rebuild_lifecycle(studio, monkeypatch):
     monkeypatch.setattr(gpu.shutil, "which", lambda name: "/fixture")
     seen = []
 
-    def engine(root, stage, method, budget):
+    def engine(root, stage, method, budget, prune):
         paths = root / "raw"
         unpack(root / "input.zip", paths)
-        seen.append((len(list(paths.iterdir())), method, budget))
+        seen.append((len(list(paths.iterdir())), method, budget, prune))
         stage("training")
         if len(seen) == 1:
             raise ValueError("invalid views")
@@ -73,9 +75,9 @@ def test_rebuild_lifecycle(studio, monkeypatch):
             (root / name).write_bytes(b"fixture")
 
     monkeypatch.setattr(gpu, "reconstruct", engine)
-    id = client.post("/v1/scenes", json={"name": "test scene", "budget": 40}).json()[
-        "id"
-    ]
+    id = client.post(
+        "/v1/scenes", json={"name": "test scene", "budget": 40, "prune": True}
+    ).json()["id"]
     scene = "/v1/scenes/" + id
     assert client.post(scene + "/submit").status_code == 422
     for i in range(3):
@@ -101,7 +103,9 @@ def test_rebuild_lifecycle(studio, monkeypatch):
     assert until("failed")["error"]
     assert client.post(scene + "/retry").is_success
     until("ready")
-    assert seen == [(3, "diverse", 40)] * 2
+    # The pruning choice survives storage, dispatch and a retry.
+    assert seen == [(3, "diverse", 40, True)] * 2
+    assert client.get("/v1/scenes").json()[0]["prune"] is True
     assert client.get(scene + "/assets/scene.ply").content == b"fixture"
     assert client.get("/v1/public/" + id).status_code == 404
     public = client.put(scene + "/sharing?enabled=true").json()["path"]
@@ -113,6 +117,25 @@ def test_rebuild_lifecycle(studio, monkeypatch):
     assert client.get("/v1/scenes").json()[0]["name"] == "renamed"
     assert client.delete(scene).is_success
     assert not (api.ROOT / id).exists()
+
+
+def test_scenes_from_before_pruning_option(tmp_path, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setattr(api, "ROOT", tmp_path)
+    old = sqlite3.connect(tmp_path / "state.sqlite")
+    old.executescript("""
+        CREATE TABLE scenes(id TEXT PRIMARY KEY,name TEXT,stage TEXT,error TEXT,method TEXT,budget INTEGER,
+        created TEXT DEFAULT CURRENT_TIMESTAMP,run TEXT,node TEXT);
+        INSERT INTO scenes(id,name,stage,method,budget) VALUES ('old','old scene','ready','diverse',80);
+    """)
+    old.commit()
+    old.close()
+    api.initialize()
+    api.initialize()
+    with database(tmp_path) as db:
+        row = db.execute("SELECT * FROM scenes WHERE id='old'").fetchone()
+        assert api.public(row)["prune"] is False
 
 
 def test_recover_interrupted_worker(studio):
@@ -272,3 +295,170 @@ def test_live_preview_reaches_phones(studio, tmp_path):
     relayed = client.get(f"/v1/scenes/{scene}/preview/preview.json").json()
     assert relayed["count"] == 3 and relayed["kind"] == "sparse"
     assert client.get(f"/v1/scenes/{scene}/preview/views.jpg").status_code == 404
+
+
+def test_same_dimensions(tmp_path):
+    from worker.pipeline import same_dimensions
+
+    uniform = tmp_path / "uniform"
+    uniform.mkdir()
+    for i in range(3):
+        Image.new("RGB", (64, 48)).save(uniform / f"{i:04}.jpg")
+    assert same_dimensions(uniform) is True
+
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    Image.new("RGB", (64, 48)).save(mixed / "0000.jpg")
+    Image.new("RGB", (48, 64)).save(mixed / "0001.jpg")
+    assert same_dimensions(mixed) is False
+
+
+def test_match_features_and_brush_options(tmp_path, monkeypatch):
+    from worker import pipeline
+
+    calls = []
+    monkeypatch.setattr(pipeline, "run", lambda *args, **_: calls.append(args))
+    db = tmp_path / "cameras.db"
+    images = tmp_path / "images"
+
+    pipeline.match_features(db, images, single_camera=True, matcher="exhaustive")
+    assert "--ImageReader.single_camera" in calls[0]
+    assert calls[1][:2] == ("colmap", "exhaustive_matcher")
+
+    calls.clear()
+    pipeline.match_features(db, images, single_camera=False, matcher="sequential")
+    assert "--ImageReader.single_camera" not in calls[0]
+    assert calls[1][:2] == ("colmap", "sequential_matcher")
+
+    with pytest.raises(ValueError):
+        pipeline.match_features(db, images, matcher="invalid")
+
+    for name in (
+        "MGS_MAX_RESOLUTION",
+        "MGS_MAX_SPLATS",
+        "MGS_OPAC_LOSS_WEIGHT",
+        "MGS_REFINE_EVERY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert pipeline.DEFAULT_STEPS == 15000
+    args, cfg = pipeline.brush_options(pipeline.DEFAULT_STEPS, 64, 1000, tmp_path)
+    assert cfg == {
+        "steps": 15000,
+        "max_resolution": 1200,
+        "max_splats": 500000,
+        "opac_loss_weight": None,
+        "refine_every": None,
+    }
+    assert "--opac-loss-weight" not in args
+    assert "--refine-every" not in args
+
+    monkeypatch.setenv("MGS_MAX_RESOLUTION", "1600")
+    monkeypatch.setenv("MGS_MAX_SPLATS", "1000000")
+    monkeypatch.setenv("MGS_OPAC_LOSS_WEIGHT", "1e-5")
+    monkeypatch.setenv("MGS_REFINE_EVERY", "auto")
+    args, cfg = pipeline.brush_options(15000, 64, 3000, tmp_path)
+    assert cfg == {
+        "steps": 15000,
+        "max_resolution": 1600,
+        "max_splats": 1000000,
+        "opac_loss_weight": 1e-5,
+        "refine_every": 64,
+    }
+    assert "--opac-loss-weight" in args and "--refine-every" in args
+
+    monkeypatch.setenv("MGS_REFINE_EVERY", "120")
+    _, cfg = pipeline.brush_options(5000, 64, 1000, tmp_path)
+    assert cfg["refine_every"] == 120
+
+
+def test_package_encodes_on_configured_device(tmp_path, monkeypatch):
+    from worker import pipeline
+
+    calls = []
+
+    def fake_run(*args):
+        calls.append(args)
+        output = args[-1]
+        if output.suffix == ".html":
+            output.write_text("createViewer({ container: document.body, settings, ...options });")
+
+    monkeypatch.setattr(pipeline, "run", fake_run)
+    monkeypatch.setattr(pipeline, "splat_transform", lambda: "splat-transform")
+
+    def devices():
+        return [c[c.index("-g") + 1] if "-g" in c else None for c in calls]
+
+    monkeypatch.delenv("MGS_SPLAT_GPU", raising=False)
+    pipeline.package(tmp_path, {}, "brush")
+    assert devices() == ["cpu", "cpu", None, "cpu"]
+
+    calls.clear()
+    monkeypatch.setenv("MGS_SPLAT_GPU", "1")
+    pipeline.package(tmp_path, {}, "brush")
+    assert devices() == ["1", "1", None, "1"]
+
+
+def test_pup_pruning_replaces_scene(tmp_path, monkeypatch):
+    from worker import pipeline
+
+    def ply(path, count):
+        path.write_bytes(f"ply\nelement vertex {count}\nend_header\n".encode())
+
+    root = tmp_path / "run"
+    dataset = root / "dataset"
+    (dataset / "images").mkdir(parents=True)
+    (dataset / "sparse").mkdir()
+    (dataset / "sparse" / "images.bin").write_bytes(b"")
+    ply(root / "scene.ply", 1000)
+    repo = tmp_path / "pup"
+    repo.mkdir()
+    (repo / "prune_finetune.py").write_text("")
+    calls = []
+
+    def fake_run(*args, cwd=None):
+        calls.append(args)
+        flag = dict(zip(args, args[1:]))
+        scene, start = Path(flag["-s"]), Path(flag["--start_pointcloud"])
+        # PUP's own layout assumptions: COLMAP model under sparse/0, start step in the folder name.
+        assert (scene / "sparse" / "0" / "images.bin").is_file()
+        assert (scene / "images").is_dir()
+        assert start.parent.name == "iteration_30000" and start.is_file()
+        out = Path(flag["-m"]) / "point_cloud" / "iteration_35000" / "point_cloud.ply"
+        out.parent.mkdir(parents=True)
+        ply(out, 200)
+
+    monkeypatch.setattr(pipeline, "run", fake_run)
+    monkeypatch.setenv("MGS_PUP_DIR", str(repo))
+    monkeypatch.setenv("MGS_PUP_PYTHON", sys.executable)
+    monkeypatch.delenv("MGS_PUP_PERCENT", raising=False)
+
+    result = pipeline.prune_with_pup(root, dataset)
+    assert result == {"method": "pup", "percent": 0.8, "finetune_steps": 5000, "splats_before": 1000}
+    assert pipeline.ply_vertex_count(root / "scene.ply") == 200
+    assert not (root / "pruning").exists()
+    assert calls[0][1] == repo / "prune_finetune.py"
+
+    monkeypatch.delenv("MGS_PUP_DIR")
+    with pytest.raises(ValueError):
+        pipeline.prune_with_pup(root, dataset)
+
+
+def test_keep_runs_debug_switch(studio, monkeypatch):
+    _, _, worker = studio
+    kept_id = uuid4()
+    removed_id = uuid4()
+    for run_id in (kept_id, removed_id):
+        (gpu.ROOT / run_id.hex).mkdir()
+        with database(gpu.ROOT) as db:
+            db.execute("INSERT INTO runs VALUES (?,?,NULL)", (run_id.hex, "ready"))
+
+    monkeypatch.setenv("MGS_KEEP_RUNS", "1")
+    reply = worker.delete(f"/v1/runs/{kept_id}")
+    assert reply.status_code == 200 and reply.json() == {"removed": False, "kept": True}
+    assert (gpu.ROOT / kept_id.hex).is_dir()
+    assert worker.get(f"/v1/runs/{kept_id}").status_code == 404
+
+    monkeypatch.delenv("MGS_KEEP_RUNS")
+    reply = worker.delete(f"/v1/runs/{removed_id}")
+    assert reply.status_code == 200 and reply.json() == {"removed": True}
+    assert not (gpu.ROOT / removed_id.hex).exists()

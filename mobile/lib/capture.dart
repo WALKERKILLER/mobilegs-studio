@@ -13,6 +13,24 @@ import 'ui.dart';
 
 const _attitude = EventChannel('mobilegs/attitude');
 
+const captureResolutions = [
+  ResolutionPreset.veryHigh,
+  ResolutionPreset.ultraHigh,
+  ResolutionPreset.high,
+];
+
+ResolutionPreset nextCaptureResolution(ResolutionPreset current) {
+  final idx = captureResolutions.indexOf(current);
+  return captureResolutions[(idx + 1) % captureResolutions.length];
+}
+
+String captureResolutionLabel(ResolutionPreset preset) => switch (preset) {
+  ResolutionPreset.veryHigh => '1080p',
+  ResolutionPreset.ultraHigh => '4K',
+  ResolutionPreset.high => '720p',
+  _ => '标清',
+};
+
 /// A camera that coaches a reconstruction-grade capture: a dial fills as the
 /// phone circles the subject, tracked texture shows how well each view
 /// overlaps the last one, and photos take themselves when a new angle is steady.
@@ -27,8 +45,8 @@ enum _Tone { good, fair, poor }
 class _CaptureState extends State<CapturePage>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   CameraController? camera;
-  ResolutionPreset resolution = ResolutionPreset.high;
-  bool busy = false, video = false, auto = true;
+  ResolutionPreset resolution = ResolutionPreset.veryHigh;
+  bool busy = false, video = false, auto = true, aeAfLocked = false;
   String? failure;
   int generation = 0;
   DateTime? recordingSince;
@@ -102,10 +120,27 @@ class _CaptureState extends State<CapturePage>
     if (state == AppLifecycleState.resumed && camera == null) open();
   }
 
+  Future<void> _setCameraLock(CameraController c, bool locked) async {
+    var ok = false;
+    try {
+      await c.setExposureMode(
+        locked ? ExposureMode.locked : ExposureMode.auto,
+      );
+      ok = true;
+    } catch (_) {}
+    try {
+      await c.setFocusMode(locked ? FocusMode.locked : FocusMode.auto);
+      ok = true;
+    } catch (_) {}
+    if (!mounted || camera != c) return;
+    if (!locked || ok) setState(() => aeAfLocked = locked && ok);
+  }
+
   Future<void> open() async {
     final version = ++generation;
     final old = camera;
     camera = null;
+    aeAfLocked = false;
     await old?.dispose();
     if (!mounted || version != generation) return;
     setState(() => failure = null);
@@ -135,6 +170,13 @@ class _CaptureState extends State<CapturePage>
       if (mounted) setState(() {});
     } catch (_) {
       await c?.dispose();
+      if (mounted &&
+          generation == version &&
+          resolution != ResolutionPreset.high) {
+        resolution = ResolutionPreset.high;
+        await open();
+        return;
+      }
       if (mounted && generation == version) {
         setState(() {
           camera = null;
@@ -272,10 +314,12 @@ class _CaptureState extends State<CapturePage>
     try {
       final x = await c.takePicture();
       if (!mounted) return;
-      if (photos.isEmpty) scan.restart();
+      final first = photos.isEmpty;
+      if (first) scan.restart();
       photos.add(File(x.path));
       if (!auto) HapticFeedback.mediumImpact();
       if (frame != null) keyframe(frame!);
+      if (first) await _setCameraLock(c, true);
     } catch (_) {
       // A missed frame is retried from the next analysis.
     } finally {
@@ -292,6 +336,7 @@ class _CaptureState extends State<CapturePage>
       if (c.value.isRecordingVideo) {
         final clip = await c.stopVideoRecording();
         clock?.cancel();
+        await _setCameraLock(c, false);
         if (mounted) Navigator.pop(context, [File(clip.path)]);
         return;
       }
@@ -307,6 +352,7 @@ class _CaptureState extends State<CapturePage>
       scan.restart();
       marks = 1;
       if (frame != null) keyframe(frame!);
+      await _setCameraLock(c, true);
     } catch (_) {
       // The shutter stays available; nothing was recorded.
     } finally {
@@ -335,6 +381,7 @@ class _CaptureState extends State<CapturePage>
     );
     if (discard != true || !mounted) return;
     if (recording) await c!.stopVideoRecording().catchError((_) => XFile(''));
+    if (c != null) await _setCameraLock(c, false);
     if (mounted) Navigator.pop(context);
   }
 
@@ -483,6 +530,18 @@ class _CaptureState extends State<CapturePage>
                               onPressed: () => Navigator.maybePop(context),
                             ),
                             const Spacer(),
+                            if (started && c != null) ...[
+                              GlassButton(
+                                icon: aeAfLocked
+                                    ? Icons.lock_rounded
+                                    : Icons.lock_open_rounded,
+                                tooltip: aeAfLocked
+                                    ? '已锁定曝光和对焦（点击解锁）'
+                                    : '点击锁定曝光和对焦',
+                                onPressed: () => _setCameraLock(c, !aeAfLocked),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
                             if (!video) ...[
                               GlassButton(
                                 icon: auto
@@ -500,18 +559,13 @@ class _CaptureState extends State<CapturePage>
                                 onPressed: recording || busy || started
                                     ? null
                                     : () {
-                                        resolution =
-                                            resolution == ResolutionPreset.high
-                                            ? ResolutionPreset.medium
-                                            : ResolutionPreset.high;
+                                        resolution = nextCaptureResolution(
+                                          resolution,
+                                        );
                                         open();
                                       },
                                 icon: const Icon(Icons.hd_outlined),
-                                label: Text(
-                                  resolution == ResolutionPreset.high
-                                      ? '高清'
-                                      : '标清',
-                                ),
+                                label: Text(captureResolutionLabel(resolution)),
                               ),
                             ),
                           ],
