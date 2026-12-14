@@ -136,6 +136,25 @@ class _CaptureState extends State<CapturePage>
     if (!locked || ok) setState(() => aeAfLocked = locked && ok);
   }
 
+  /// Keeps the optics identical across views, since SfM shares one set of intrinsics:
+  /// no flash, the main lens at 1×, and no electronic stabilization warping frames.
+  Future<void> _fixOptics(CameraController c) async {
+    try {
+      await c.setFlashMode(FlashMode.off);
+    } catch (_) {}
+    try {
+      final low = await c.getMinZoomLevel();
+      final high = await c.getMaxZoomLevel();
+      await c.setZoomLevel(1.0.clamp(low, high));
+    } catch (_) {}
+    try {
+      await c.setVideoStabilizationMode(
+        VideoStabilizationMode.off,
+        allowFallback: false,
+      );
+    } catch (_) {}
+  }
+
   Future<void> open() async {
     final version = ++generation;
     final old = camera;
@@ -165,6 +184,7 @@ class _CaptureState extends State<CapturePage>
         await c.dispose();
         return;
       }
+      await _fixOptics(c);
       camera = c;
       if (c.supportsImageStreaming()) await c.startImageStream(analyze);
       if (mounted) setState(() {});
@@ -410,23 +430,21 @@ class _CaptureState extends State<CapturePage>
       return (_Tone.fair, Icons.blur_on_rounded, '画面模糊或缺少纹理，靠近一点');
     }
     if (scan.oriented && scan.band == null) {
-      return scan.elevation < 0
-          ? (_Tone.fair, Icons.north_rounded, '举高一点，平视或略微俯拍')
-          : (_Tone.fair, Icons.south_rounded, '放低一点，回到平视高度');
+      return (_Tone.fair, Icons.north_rounded, '举高一点，平视或略微俯拍');
     }
     if (missing == null) {
-      return scan.coverage(1) < .5
-          ? (_Tone.good, Icons.check_circle_rounded, '已达到重建标准，从高处再绕一圈顶部会更完整')
+      return scan.roof < roofCoverage
+          ? (_Tone.good, Icons.north_rounded, '已达到重建标准，再举高俯拍并从正上方补几张，顶部会更完整')
           : (_Tone.good, Icons.check_circle_rounded, '已达到重建标准');
+    }
+    if (missing == Shortfall.high && scan.band == ScanTracker.eyeLevel) {
+      return (_Tone.good, Icons.north_rounded, '平视一圈已完成，举高手机向下俯拍，再绕半圈以上');
     }
     final gap = scan.nearestGap();
     if (gap != null && gap != 0) {
       return gap > 0
           ? (_Tone.good, Icons.east_rounded, '向右继续绕行')
           : (_Tone.good, Icons.west_rounded, '向左补上空缺');
-    }
-    if (scan.oriented && scan.coverage(0) == 1) {
-      return (_Tone.good, Icons.north_rounded, '举高手机，从上方再绕一圈');
     }
     return (
       _Tone.good,
@@ -929,9 +947,11 @@ class CoverageDial extends CustomPainter {
     final t = now.value;
     final center = size.center(Offset.zero);
     final r = size.shortestSide / 2;
+    // A dome seen from above: eye level outside, the top in the middle.
     final rings = [
       (r * .9, 1.0, scheme.primary),
-      (r * .7, .72, scheme.tertiary),
+      (r * .7, .8, scheme.primary),
+      (r * .5, .64, scheme.tertiary),
     ];
     final idle = Paint()
       ..color = scheme.onSurface.withValues(alpha: .3)
@@ -946,9 +966,10 @@ class CoverageDial extends CustomPainter {
       ..color = Colors.black.withValues(alpha: .22);
     for (final (band, (radius, weight, color)) in rings.indexed) {
       final row = scan.cells[band];
-      for (var i = 0; i < ticks; i++) {
-        final heading = (i + .5) / ticks * 2 * math.pi;
-        final sector = (i * ScanTracker.sectors) ~/ ticks;
+      final count = ticks * row.length ~/ ScanTracker.bands[0].$3;
+      for (var i = 0; i < count; i++) {
+        final heading = (i + .5) / count * 2 * math.pi;
+        final sector = (i * row.length) ~/ count;
         double q;
         double grow;
         if (scan.oriented) {
@@ -958,7 +979,7 @@ class CoverageDial extends CustomPainter {
               : 0;
         } else {
           // Without attitude sensors the dial just counts views.
-          final lit = band == 0 && i < views * ticks / minViews;
+          final lit = band == 0 && i < views * count / minViews;
           q = lit ? 1 : 0;
           grow = q;
         }
@@ -989,6 +1010,29 @@ class CoverageDial extends CustomPainter {
       }
     }
 
+    final top = scan.cells[ScanTracker.top][0];
+    final cap = r * .18;
+    // Until the top is covered the cap stays an outline, so its underlay is a ring too.
+    canvas.drawCircle(
+      center,
+      top > 0 ? cap + 2 : cap,
+      Paint()
+        ..style = top > 0 ? PaintingStyle.fill : PaintingStyle.stroke
+        ..strokeWidth = 4
+        ..color = shadow.color,
+    );
+    canvas.drawCircle(
+      center,
+      cap,
+      top > 0
+          ? (Paint()
+              ..color = scheme.tertiary.withValues(alpha: .55 + .45 * top))
+          : (Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 2
+              ..color = idle.color),
+    );
+
     if (done > 0) {
       final radius = r * .9 + 18;
       canvas.drawArc(
@@ -1006,9 +1050,21 @@ class CoverageDial extends CustomPainter {
 
     if (!scan.oriented || !started) return;
     final band = scan.band;
-    final radius = band == 1 || (band == null && scan.elevation > 0)
-        ? r * .7 + 5
-        : r * .9 + 7;
+    // The marker slides inward as the phone rises, from the outer ring to the top.
+    const stops = [(2.5, .9), (35.0, .7), (62.5, .5), (90.0, 0.0)];
+    var reach = .9 + 7 / r;
+    for (var i = 1; i < stops.length; i++) {
+      final (e0, r0) = stops[i - 1];
+      final (e1, r1) = stops[i];
+      if (scan.elevation <= e1) {
+        reach =
+            r0 +
+            (r1 - r0) * ((scan.elevation - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        break;
+      }
+      reach = r1;
+    }
+    final radius = r * reach + (reach > .85 ? 7 : 0);
     final a = _angle(scan.heading);
     final at = center + Offset(math.cos(a), math.sin(a)) * radius;
     final tone = band == null || !steady ? scheme.tertiary : scheme.primary;

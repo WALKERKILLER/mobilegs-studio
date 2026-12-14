@@ -330,6 +330,11 @@ def test_match_features_and_brush_options(tmp_path, monkeypatch):
     assert "--ImageReader.single_camera" not in calls[0]
     assert calls[1][:2] == ("colmap", "sequential_matcher")
 
+    calls.clear()
+    pipeline.match_features(db, images, wide=True)
+    assert "--SiftExtraction.estimate_affine_shape" in calls[0]
+    assert "--FeatureMatching.guided_matching" in calls[1]
+
     with pytest.raises(ValueError):
         pipeline.match_features(db, images, matcher="invalid")
 
@@ -369,6 +374,48 @@ def test_match_features_and_brush_options(tmp_path, monkeypatch):
     monkeypatch.setenv("MGS_REFINE_EVERY", "120")
     _, cfg = pipeline.brush_options(5000, 64, 1000, tmp_path)
     assert cfg["refine_every"] == 120
+
+
+def test_register_views_retries_with_wide_sift(tmp_path, monkeypatch):
+    from worker import pipeline
+
+    def write_model(sparse, size):
+        (sparse / "0").mkdir()
+        (sparse / "0" / "images.bin").write_bytes(size.to_bytes(8, "little"))
+
+    registered = {"sparse": 70, "sparse-wide": 78}
+    tried = []
+
+    def fake_run(*args, **_):
+        if args[1] == "mapper":
+            sparse = Path(args[-1])
+            tried.append(sparse.name)
+            write_model(sparse, registered[sparse.name])
+
+    monkeypatch.setattr(pipeline, "run", fake_run)
+    options = {"single_camera": True, "matcher": "exhaustive"}
+    for name in "abcd":
+        (tmp_path / name).mkdir()
+
+    monkeypatch.delenv("MGS_WIDE_SIFT", raising=False)
+    db, models, wide = pipeline.register_views(tmp_path / "a", tmp_path, 80, **options)
+    assert tried == ["sparse", "sparse-wide"] and wide and db.name == "cameras-wide.db"
+    assert pipeline.model_size(models[0]) == 78
+
+    tried.clear()
+    registered["sparse"] = 79
+    *_, wide = pipeline.register_views(tmp_path / "b", tmp_path, 80, **options)
+    assert tried == ["sparse"] and not wide
+
+    tried.clear()
+    registered["sparse"] = 70
+    monkeypatch.setenv("MGS_WIDE_SIFT", "0")
+    *_, wide = pipeline.register_views(tmp_path / "c", tmp_path, 80, **options)
+    assert tried == ["sparse"] and not wide
+
+    monkeypatch.setenv("MGS_WIDE_SIFT", "yes")
+    with pytest.raises(ValueError):
+        pipeline.register_views(tmp_path / "d", tmp_path, 80, **options)
 
 
 def test_package_encodes_on_configured_device(tmp_path, monkeypatch):
