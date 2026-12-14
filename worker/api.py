@@ -19,10 +19,20 @@ from shared.protocol import (
     receive,
     require,
 )
-from worker.pipeline import cancel_file, reconstruct, splat_transform
+from worker.pipeline import cancel_file, pup_tool, reconstruct, splat_transform
 
 ROOT = Path(os.getenv("MGS_WORK_DIR", ".mobilegs/worker")).resolve()
 lock = threading.Lock()
+
+
+def keep_runs_enabled():
+    """Preserve finished worker run directories for pose and training inspection."""
+    return os.getenv("MGS_KEEP_RUNS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 @asynccontextmanager
@@ -57,10 +67,10 @@ def health():
     missing = [name for name in required if not shutil.which(name)]
     if not splat_transform():
         missing.append("splat-transform")
-    return dict(protocol=PROTOCOL, trainer=trainer, missing=missing)
+    return dict(protocol=PROTOCOL, trainer=trainer, missing=missing, pruning=bool(pup_tool()))
 
 
-def train(key, method, budget):
+def train(key, method, budget, prune):
     def update(stage, error=None):
         with database(ROOT) as db:
             db.execute(
@@ -77,7 +87,7 @@ def train(key, method, budget):
     marker = ROOT / key / "cancel"
     token = cancel_file.set(marker)
     try:
-        reconstruct(ROOT / key, progress, method, budget)
+        reconstruct(ROOT / key, progress, method, budget, prune=prune)
         if not all((ROOT / key / name).stat().st_size for name in ASSETS):
             raise ValueError()
         update("canceled" if marker.exists() else "ready")
@@ -113,6 +123,7 @@ async def submit(
     request: Request,
     method: Literal["uniform", "sharp", "novel", "diverse"] = "diverse",
     budget: int = Query(80, ge=3, le=120),
+    prune: bool = False,
 ):
     key = run_id.hex
     with database(ROOT) as db:
@@ -128,7 +139,7 @@ async def submit(
         path.replace(directory / "input.zip")
         with database(ROOT) as db:
             db.execute("INSERT INTO runs VALUES (?,?,NULL)", (key, "selecting"))
-        threading.Thread(target=train, args=(key, method, budget), daemon=True).start()
+        threading.Thread(target=train, args=(key, method, budget, prune), daemon=True).start()
     except BaseException:
         lock.release()
         raise
@@ -165,5 +176,7 @@ def discard(run_id: UUID):
         raise HTTPException(409)
     with database(ROOT) as db:
         db.execute("DELETE FROM runs WHERE id=?", (run_id.hex,))
+    if keep_runs_enabled():
+        return {"removed": False, "kept": True}
     shutil.rmtree(ROOT / run_id.hex, ignore_errors=True)
     return {"removed": True}

@@ -114,35 +114,81 @@ List<(int, int)?> follow(
     if (best >= accept) continue;
     moved[n] = (x + bx, y + by);
   }
-  final shifts = [
+  final pairs = [
     for (final (n, p) in moved.indexed)
-      if (p != null) (p.$1 - points[n]!.$1, p.$2 - points[n]!.$2),
+      if (p != null) (points[n]!, p),
   ];
-  if (shifts.isEmpty) return moved;
-  int median(Iterable<int> v) => (v.toList()..sort())[shifts.length ~/ 2];
-  final mx = median(shifts.map((s) => s.$1));
-  final my = median(shifts.map((s) => s.$2));
-  // Parallax spreads motion while orbiting; drop only clear outliers.
+  if (pairs.length < 3) return moved;
+  // Orbiting over the top rolls and zooms the image, so points move apart;
+  // fit rotation, scale and shift together and drop only clear outliers.
+  var keep = pairs;
+  for (var pass = 0; pass < 2; pass++) {
+    final fit = _similarity(keep);
+    final next = [
+      for (final pair in pairs)
+        if (_residual(fit, pair) <= (pass == 0 ? 10 : 6)) pair,
+    ];
+    if (next.length < 3) break;
+    keep = next;
+  }
+  final fit = _similarity(keep);
   for (final (n, p) in moved.indexed) {
-    if (p == null) continue;
-    final (dx, dy) = (p.$1 - points[n]!.$1, p.$2 - points[n]!.$2);
-    if ((dx - mx).abs() + (dy - my).abs() > 6) moved[n] = null;
+    if (p != null && _residual(fit, (points[n]!, p)) > 6) moved[n] = null;
   }
   return moved;
 }
 
-/// Where the camera has looked from, on an eye-level and a high orbit around
-/// the subject, from the phone's gravity-aligned attitude.
+typedef _Similarity = (double a, double b, double tx, double ty);
+
+/// Least-squares x' = [a −b; b a]·x + t over matched points (Umeyama in 2-D).
+_Similarity _similarity(List<((int, int), (int, int))> pairs) {
+  var mx = 0.0, my = 0.0, nx = 0.0, ny = 0.0;
+  for (final ((x, y), (u, v)) in pairs) {
+    mx += x;
+    my += y;
+    nx += u;
+    ny += v;
+  }
+  final k = pairs.length.toDouble();
+  (mx, my, nx, ny) = (mx / k, my / k, nx / k, ny / k);
+  var dot = 0.0, cross = 0.0, norm = 0.0;
+  for (final ((x, y), (u, v)) in pairs) {
+    final (px, py, qx, qy) = (x - mx, y - my, u - nx, v - ny);
+    dot += px * qx + py * qy;
+    cross += px * qy - py * qx;
+    norm += px * px + py * py;
+  }
+  if (norm == 0) return (1, 0, nx - mx, ny - my);
+  final a = dot / norm, b = cross / norm;
+  return (a, b, nx - (a * mx - b * my), ny - (b * mx + a * my));
+}
+
+double _residual(_Similarity s, ((int, int), (int, int)) pair) {
+  final (a, b, tx, ty) = s;
+  final ((x, y), (u, v)) = pair;
+  return (a * x - b * y + tx - u).abs() + (b * x + a * y + ty - v).abs();
+}
+
+/// One orbit around the subject: viewpoint heights in degrees and the number
+/// of cells around it, so cells cover similar areas of the viewing dome.
+typedef Band = (double low, double high, int cells);
+
+/// Where the camera has looked from, on the dome of viewpoints over the
+/// subject, from the phone's gravity-aligned attitude.
 class ScanTracker {
-  static const sectors = 24;
+  /// Eye level, high, steep and straight down onto the top.
+  static const bands = <Band>[
+    (-15.0, 20.0, 24),
+    (20.0, 50.0, 18),
+    (50.0, 75.0, 10),
+    (75.0, 90.01, 1),
+  ];
+  static const eyeLevel = 0, high = 1, steep = 2, top = 3;
 
-  /// Height of the viewpoint above the subject, in degrees, for each orbit.
-  static const bands = [(-15.0, 25.0), (25.0, 65.0)];
-
-  final cells = [Float32List(sectors), Float32List(sectors)];
+  final cells = [for (final b in bands) Float32List(b.$3)];
 
   /// Orbit time at which each cell was first covered, for the dial's entrance.
-  final lit = [Float64List(sectors), Float64List(sectors)];
+  final lit = [for (final b in bands) Float64List(b.$3)];
   double? _origin;
   double _azimuth = 0;
   bool oriented = false;
@@ -183,7 +229,7 @@ class ScanTracker {
   /// Forgets coverage and counts heading from where the phone points now.
   void restart() {
     for (final row in [...cells, ...lit]) {
-      row.fillRange(0, sectors, 0);
+      row.fillRange(0, row.length, 0);
     }
     if (oriented) _origin = _azimuth;
     heading = 0;
@@ -191,77 +237,100 @@ class ScanTracker {
 
   bool get steady => !oriented || steadyFor >= .25;
 
-  int get sector => (heading / (2 * math.pi) * sectors).floor() % sectors;
-
-  /// The orbit the phone is on now, or null above or below both.
+  /// The orbit the phone is on now, or null below the subject.
   int? get band {
-    for (final (i, (low, high)) in bands.indexed) {
+    for (final (i, (low, high, _)) in bands.indexed) {
       if (elevation >= low && elevation < high) return i;
     }
     return null;
+  }
+
+  /// Cell of the current heading on orbit [b].
+  int cellOf(int b) {
+    final n = bands[b].$3;
+    return (heading / (2 * math.pi) * n).floor() % n;
   }
 
   /// Records a usable view from here with [quality] in 0–1; true when it filled a new cell.
   bool mark(double quality, double now) {
     final b = band;
     if (!oriented || b == null) return false;
-    final fresh = cells[b][sector] == 0;
-    if (fresh) lit[b][sector] = now;
-    cells[b][sector] = math.max(cells[b][sector], quality);
+    final c = cellOf(b);
+    final fresh = cells[b][c] == 0;
+    if (fresh) lit[b][c] = now;
+    cells[b][c] = math.max(cells[b][c], quality);
     return fresh;
   }
 
-  bool get covered => band != null && cells[band!][sector] > 0;
+  bool get covered => band != null && cells[band!][cellOf(band!)] > 0;
 
-  double coverage(int b) => cells[b].where((q) => q > 0).length / sectors;
+  double coverage(int b) => cells[b].where((q) => q > 0).length / bands[b].$3;
 
-  /// Covered share of the viewing sphere both orbits span, weighted by area.
+  static double _area(Band b) =>
+      math.sin(math.min(b.$2, 90) * math.pi / 180) -
+      math.sin(b.$1 * math.pi / 180);
+
+  /// Covered share of the viewing dome above eye level, weighted by area.
   double get total {
-    double weight((double, double) b) =>
-        math.sin(b.$2 * math.pi / 180) - math.sin(b.$1 * math.pi / 180);
-    final all = bands.map(weight).reduce((a, b) => a + b);
-    return [
-          for (var i = 0; i < bands.length; i++) coverage(i) * weight(bands[i]),
-        ].reduce((a, b) => a + b) /
-        all;
+    final all = bands.map(_area).reduce((a, b) => a + b);
+    var sum = 0.0;
+    for (final (i, b) in bands.indexed) {
+      sum += coverage(i) * _area(b);
+    }
+    return sum / all;
   }
 
-  /// Longest run of empty sectors on an orbit, in sectors.
+  /// Covered share of the steep orbit and the top, weighted by area.
+  double get roof {
+    final a = _area(bands[steep]), b = _area(bands[top]);
+    return (coverage(steep) * a + coverage(top) * b) / (a + b);
+  }
+
+  /// Longest run of empty cells on an orbit, in cells.
   int gap(int b) {
     final row = cells[b];
-    if (row.every((q) => q == 0)) return sectors;
+    if (row.every((q) => q == 0)) return row.length;
     var longest = 0, run = 0;
-    for (var i = 0; i < sectors * 2; i++) {
-      run = row[i % sectors] == 0 ? run + 1 : 0;
-      longest = math.max(longest, math.min(run, sectors));
+    for (var i = 0; i < row.length * 2; i++) {
+      run = row[i % row.length] == 0 ? run + 1 : 0;
+      longest = math.max(longest, math.min(run, row.length));
     }
     return longest;
   }
 
-  /// Steps to the nearest empty sector on the current orbit: positive means
+  /// Steps to the nearest empty cell on the current orbit: positive means
   /// keep walking to the right around the subject.
   int? nearestGap() {
     final b = band;
-    if (b == null) return null;
-    for (var d = 0; d <= sectors ~/ 2; d++) {
-      if (cells[b][(sector + d) % sectors] == 0) return d;
-      if (cells[b][(sector - d) % sectors] == 0) return -d;
+    if (b == null || b == top) return null;
+    final row = cells[b], at = cellOf(b);
+    for (var d = 0; d <= row.length ~/ 2; d++) {
+      if (row[(at + d) % row.length] == 0) return d;
+      if (row[(at - d) % row.length] == 0) return -d;
     }
     return null;
   }
 }
 
 /// What still stands between a capture and a dependable reconstruction.
-enum Shortfall { views, orbit, gap }
+enum Shortfall { views, orbit, gap, high }
 
 /// Minimums for a capture that usually registers: a near-complete eye-level
-/// orbit without a wide hole and enough distinct sharp views.
-const minViews = 20, maxGapSectors = 2, eyeLevelCoverage = .8;
+/// orbit without a wide hole, half an orbit from above, and enough distinct
+/// sharp views. The roof is advised, not required: tall subjects hide it.
+const minViews = 20,
+    maxGapSectors = 2,
+    eyeLevelCoverage = .8,
+    highCoverage = .5,
+    roofCoverage = .5;
 
 Shortfall? shortfall(ScanTracker scan, int views) {
   if (views < minViews) return Shortfall.views;
   if (!scan.oriented) return null;
-  if (scan.coverage(0) < eyeLevelCoverage) return Shortfall.orbit;
-  if (scan.gap(0) > maxGapSectors) return Shortfall.gap;
+  if (scan.coverage(ScanTracker.eyeLevel) < eyeLevelCoverage) {
+    return Shortfall.orbit;
+  }
+  if (scan.gap(ScanTracker.eyeLevel) > maxGapSectors) return Shortfall.gap;
+  if (scan.coverage(ScanTracker.high) < highCoverage) return Shortfall.high;
   return null;
 }

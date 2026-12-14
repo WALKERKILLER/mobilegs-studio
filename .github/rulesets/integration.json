@@ -30,7 +30,8 @@
           "merge",
           "squash",
           "rebase"
-        ]
+        ],
+        "require_extra_approval_for_unattributed_changes": true
       }
     },
     {
@@ -40,6 +41,10 @@
         "required_status_checks": [
           {
             "context": "integration-gate",
+            "integration_id": 15368
+          },
+          {
+            "context": "delivery-gate",
             "integration_id": 15368
           }
         ]

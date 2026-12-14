@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 
+import 'package:camera/camera.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobilegs/capture.dart';
 import 'package:mobilegs/scan.dart';
 
 Luma texture(int shiftX, int shiftY) {
@@ -12,6 +14,32 @@ Luma texture(int shiftX, int shiftY) {
       // Blocky noise: corners with texture, like a real surface.
       final u = (x - shiftX + 40) ~/ 3, v = (y - shiftY + 20) ~/ 3;
       f.px[y * f.width + x] = noise[v * 160 + u];
+    }
+  }
+  return f;
+}
+
+/// A smooth random surface rolled by [angle] radians and zoomed by [scale]
+/// about the frame centre, as when the phone orbits over the top of the subject.
+Luma rolled(double angle, double scale) {
+  final f = Luma(96, 128);
+  final random = math.Random(11);
+  const cell = 5.0, n = 64;
+  final noise = List.generate(n * n, (_) => random.nextInt(256).toDouble());
+  double at(double x, double y) {
+    final (gx, gy) = (x / cell + 20, y / cell + 20);
+    final (i, j) = (gx.floor(), gy.floor());
+    final (u, v) = (gx - i, gy - j);
+    double g(int a, int b) => noise[(b % n) * n + a % n];
+    return (g(i, j) * (1 - u) + g(i + 1, j) * u) * (1 - v) +
+        (g(i, j + 1) * (1 - u) + g(i + 1, j + 1) * u) * v;
+  }
+
+  final (c, s) = (math.cos(angle) / scale, math.sin(angle) / scale);
+  for (var y = 0; y < f.height; y++) {
+    for (var x = 0; x < f.width; x++) {
+      final (dx, dy) = (x - 48.0, y - 64.0);
+      f.px[y * f.width + x] = at(c * dx + s * dy, -s * dx + c * dy).round();
     }
   }
   return f;
@@ -44,6 +72,21 @@ void main() {
     expect(a.sharpness, greaterThan(10));
   });
 
+  test('keeps the chain while the view rolls and zooms', () {
+    // 8° of roll between analysed frames (about 70°/s at nine frames a
+    // second), 120° in total: a pure-shift outlier test loses the chain here.
+    var previous = rolled(0, 1);
+    final seeded = corners(previous);
+    var points = <(int, int)?>[...seeded];
+    for (var step = 1; step <= 15; step++) {
+      final next = rolled(step * 8 * math.pi / 180, 1);
+      points = follow(previous, points, next);
+      previous = next;
+    }
+    final overlap = points.whereType<(int, int)>().length / seeded.length;
+    expect(overlap, greaterThan(.5));
+  });
+
   test('loses a view that shares nothing', () {
     final a = texture(0, 0);
     final blank = Luma(96, 128)..px.fillRange(0, 96 * 128, 128);
@@ -59,25 +102,45 @@ void main() {
     expect(scan.elevation, closeTo(0, 1e-6));
     expect(scan.band, 0);
     expect(shortfall(scan, 30), Shortfall.orbit);
-    for (var step = 0; step < ScanTracker.sectors; step++) {
-      (x, y, z, w) = attitude(
-        (step + .5) * 2 * math.pi / ScanTracker.sectors,
-        0,
-      );
-      scan.orient(x, y, z, w, .2, .1, .5);
-      expect(scan.steady, isTrue);
-      scan.mark(1, step.toDouble());
+    void circle(double pitch, int cells, {int? until}) {
+      for (var step = 0; step < (until ?? cells); step++) {
+        (x, y, z, w) = attitude((step + .5) * 2 * math.pi / cells, pitch);
+        scan.orient(x, y, z, w, .2, .1, .5);
+        expect(scan.steady, isTrue);
+        scan.mark(1, step.toDouble());
+      }
     }
+
+    circle(0, ScanTracker.bands[0].$3);
     expect(scan.coverage(0), 1);
     expect(scan.gap(0), 0);
-    expect(shortfall(scan, 30), isNull);
+    // A full eye-level orbit is not enough: the subject is unseen from above.
+    expect(shortfall(scan, 30), Shortfall.high);
     expect(shortfall(scan, 12), Shortfall.views);
 
-    (x, y, z, w) = attitude(1, math.pi / 4);
-    scan.orient(x, y, z, w, 0, 0, .1);
+    circle(math.pi / 4, ScanTracker.bands[1].$3, until: 9);
     expect(scan.elevation, closeTo(45, 1e-6));
-    expect(scan.band, 1);
+    expect(scan.band, ScanTracker.high);
+    expect(shortfall(scan, 30), isNull);
+    expect(scan.roof, 0);
     expect(scan.total, lessThan(1));
+  });
+
+  test('counts views from steeply above and straight down', () {
+    final scan = ScanTracker();
+    var (x, y, z, w) = attitude(0, 0);
+    scan.orient(x, y, z, w, 0, 0, .1);
+    (x, y, z, w) = attitude(2, 70 * math.pi / 180);
+    scan.orient(x, y, z, w, 0, 0, .1);
+    expect(scan.band, ScanTracker.steep);
+    expect(scan.mark(1, 0), isTrue);
+    (x, y, z, w) = attitude(3, 88 * math.pi / 180);
+    scan.orient(x, y, z, w, 0, 0, .1);
+    expect(scan.band, ScanTracker.top);
+    expect(scan.nearestGap(), isNull);
+    expect(scan.mark(1, 1), isTrue);
+    expect(scan.coverage(ScanTracker.top), 1);
+    expect(scan.roof, greaterThan(.2));
   });
 
   test('points to the nearest hole', () {
@@ -86,13 +149,37 @@ void main() {
     scan.orient(x0, y0, z0, w0, 0, 0, 1);
     for (var step = 0; step < 10; step++) {
       final (x, y, z, w) = attitude(
-        (step + .5) * 2 * math.pi / ScanTracker.sectors,
+        (step + .5) * 2 * math.pi / ScanTracker.bands[0].$3,
         0,
       );
       scan.orient(x, y, z, w, 0, 0, 1);
       scan.mark(.8, 0);
     }
-    expect(scan.gap(0), ScanTracker.sectors - 10);
+    expect(scan.gap(0), ScanTracker.bands[0].$3 - 10);
     expect(scan.nearestGap(), 1);
+  });
+
+  test('capture resolution presets cycle 1080p -> 4K -> 720p', () {
+    expect(captureResolutions, [
+      ResolutionPreset.veryHigh,
+      ResolutionPreset.ultraHigh,
+      ResolutionPreset.high,
+    ]);
+    expect(
+      nextCaptureResolution(ResolutionPreset.veryHigh),
+      ResolutionPreset.ultraHigh,
+    );
+    expect(
+      nextCaptureResolution(ResolutionPreset.ultraHigh),
+      ResolutionPreset.high,
+    );
+    expect(
+      nextCaptureResolution(ResolutionPreset.high),
+      ResolutionPreset.veryHigh,
+    );
+    expect(captureResolutionLabel(ResolutionPreset.veryHigh), '1080p');
+    expect(captureResolutionLabel(ResolutionPreset.ultraHigh), '4K');
+    expect(captureResolutionLabel(ResolutionPreset.high), '720p');
+    expect(captureResolutionLabel(ResolutionPreset.medium), '标清');
   });
 }
