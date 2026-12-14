@@ -75,3 +75,7 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0005-sensor-guided-capture](0005-sensor-guided-capture.md)
 - [0006-fast-and-slow-ci](0006-fast-and-slow-ci.md)
 - [0007-promote-signed-release-assets](0007-promote-signed-release-assets.md)
+- [0008-pose-and-brush-training-defaults](0008-pose-and-brush-training-defaults.md)
+- [0009-optional-pup-pruning](0009-optional-pup-pruning.md)
+- [0010-dome-coverage-and-fixed-optics](0010-dome-coverage-and-fixed-optics.md)
+- [0011-wide-baseline-sift-retry](0011-wide-baseline-sift-retry.md)

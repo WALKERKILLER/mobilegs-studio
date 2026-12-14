@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [0010](0010-dome-coverage-and-fixed-optics.md)
 
 Class: feature
 
