@@ -205,6 +205,7 @@ def run_brush_eval(
     opac_loss_weight: float | None,
     refine_every: int | None,
     save_eval: bool = False,
+    growth_stop_iter: int | None = None,
 ) -> dict:
     """Train Brush with holdout evaluation and parse PSNR/SSIM and splat counts."""
     start = time.monotonic()
@@ -236,6 +237,8 @@ def run_brush_eval(
         cmd.extend(["--opac-loss-weight", str(opac_loss_weight)])
     if refine_every is not None:
         cmd.extend(["--refine-every", str(refine_every)])
+    if growth_stop_iter is not None:
+        cmd.extend(["--growth-stop-iter", str(growth_stop_iter)])
     if save_eval:
         cmd.append("--eval-save-to-disk")
 
@@ -275,6 +278,7 @@ def run_brush_eval(
         "max_splats": max_splats,
         "opac_loss_weight": opac_loss_weight,
         "refine_every": refine_every,
+        "growth_stop_iter": growth_stop_iter,
         "eval_views": eval_views,
         "eval_history": history,
         "psnr": final_eval.get("psnr"),

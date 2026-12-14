@@ -330,7 +330,22 @@ def extract_frames(clip, target, budget):
     return duration
 
 
-def match_features(db, images, *, single_camera=True, matcher="exhaustive"):
+# COLMAP's wide-baseline SIFT: affine-adapted regions and domain-size pooling (CPU only), then
+# matching guided by the verified two-view geometry. Views from above or below an orbit
+# register far more often, at up to 3.3x the pose time, so it runs only as a retry (decision 0011).
+WIDE_SIFT = [
+    "--SiftExtraction.estimate_affine_shape",
+    "1",
+    "--SiftExtraction.domain_size_pooling",
+    "1",
+    "--FeatureExtraction.use_gpu",
+    "0",
+]
+# Retry with wide-baseline SIFT when the largest model holds fewer of the selected views.
+WIDE_RETRY = 0.95
+
+
+def match_features(db, images, *, single_camera=True, matcher="exhaustive", wide=False):
     if matcher not in ("exhaustive", "sequential"):
         raise ValueError("无效的匹配器")
     # Sharing intrinsics across same-sized frames and matching all pairs avoids
@@ -347,8 +362,52 @@ def match_features(db, images, *, single_camera=True, matcher="exhaustive"):
     ]
     if single_camera:
         args.extend(["--ImageReader.single_camera", "1"])
+    if wide:
+        args.extend(WIDE_SIFT)
     run(*args)
-    run("colmap", f"{matcher}_matcher", "--database_path", db)
+    guided = ["--FeatureMatching.guided_matching", "1"] if wide else []
+    run("colmap", f"{matcher}_matcher", "--database_path", db, *guided)
+
+
+def model_size(model):
+    """Registered image count from the header of a binary COLMAP images.bin."""
+    with model.open("rb") as f:
+        return int.from_bytes(f.read(8), "little")
+
+
+def solve_poses(root, images, *, single_camera, matcher, wide):
+    """Match and map the views into their own database; return it with every sparse model."""
+    suffix = "-wide" if wide else ""
+    db = root / f"cameras{suffix}.db"
+    sparse = root / f"sparse{suffix}"
+    sparse.mkdir()
+    match_features(db, images, single_camera=single_camera, matcher=matcher, wide=wide)
+    run(
+        "colmap",
+        "mapper",
+        "--database_path",
+        db,
+        "--image_path",
+        images,
+        "--output_path",
+        sparse,
+    )
+    return db, list(sparse.glob("*/images.bin"))
+
+
+def register_views(root, images, selected, *, single_camera, matcher):
+    """Solve poses, retrying with wide-baseline SIFT under MGS_WIDE_SIFT=auto when views drop out."""
+    mode = os.getenv("MGS_WIDE_SIFT", "auto")
+    if mode not in ("auto", "0", "1"):
+        raise ValueError("无效的宽基线 SIFT 设置")
+    wide = mode == "1"
+    db, models = solve_poses(root, images, single_camera=single_camera, matcher=matcher, wide=wide)
+    registered = max(map(model_size, models), default=0)
+    if mode == "auto" and registered < WIDE_RETRY * selected:
+        retry = solve_poses(root, images, single_camera=single_camera, matcher=matcher, wide=True)
+        if max(map(model_size, retry[1]), default=0) > registered:
+            return *retry, True
+    return db, models, wide
 
 
 def pup_tool():
@@ -498,32 +557,15 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=(), prune=Fal
     del saved
     preview.publish(root, candidates=len(paths), **sheet)
     progress("poses")
-    db = root / "cameras.db"
-    sparse = root / "sparse"
-    sparse.mkdir()
     single_camera = same_dimensions(images)
     matcher = os.getenv("MGS_MATCHER", "exhaustive")
-    match_features(db, images, single_camera=single_camera, matcher=matcher)
-    run(
-        "colmap",
-        "mapper",
-        "--database_path",
-        db,
-        "--image_path",
-        images,
-        "--output_path",
-        sparse,
+    db, models, wide = register_views(
+        root, images, len(views), single_camera=single_camera, matcher=matcher
     )
-    models = list(sparse.glob("*/images.bin"))
     if not models:
         raise ValueError("无法配准相机，请提高相邻视角的重叠度")
-
-    def count(model):
-        with model.open("rb") as f:
-            return int.from_bytes(f.read(8), "little")
-
-    model = max(models, key=count)
-    registered = count(model)
+    model = max(models, key=model_size)
+    registered = model_size(model)
     if registered < 3:
         raise ValueError("配准相机不足三台")
     # Register held-out cameras against the frozen training map after bundle adjustment.
@@ -533,7 +575,9 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=(), prune=Fal
             raise ValueError("留出视角评估需要 Splatfacto")
         for i, source in enumerate(holdouts):
             save_view(source, images / f"eval_{i:04}.jpg")
-        match_features(db, images, single_camera=same_dimensions(images), matcher="exhaustive")
+        match_features(
+            db, images, single_camera=same_dimensions(images), matcher="exhaustive", wide=wide
+        )
         fixed = root / "evaluation-map"
         fixed.mkdir()
         run(
@@ -694,6 +738,7 @@ def reconstruct(root, stage, method="diverse", budget=80, holdouts=(), prune=Fal
                 else None,
                 single_camera=single_camera,
                 matcher=matcher,
+                wide_sift=wide,
                 sparse_models=len(models),
                 steps=steps,
                 trainer=trainer,

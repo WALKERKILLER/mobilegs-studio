@@ -64,6 +64,69 @@ Sceaux Castle 的 11 张照片由 Pierre Moulon 拍摄。一次经真实 HTTP �
 | `fixed` | 117 | 共用 / 穷举 | 678.02 | 5000 | 131.82 | 46,062 | 30.44 | 0.9455 |
 | `fixed` | 117 | 共用 / 穷举 | 678.02 | 15000 | 485.84 | 153,198 | 32.57 | 0.9562 |
 
+## 离轨视角评估
+
+Brush 自带的留出视角取自同一条拍摄轨迹，漂浮物和未覆盖区域只在离开轨迹时出现，所以该分数会高估实际观看效果。`experiments/offpath.py` 采用 Nerfbusters 的双轨迹协议：每个场景有一段训练视频和一段从其他高度、角度拍的评估视频，评估帧只用于配准和打分。训练视频按 Worker 的 `diverse` 策略取 80 帧，评估视频均匀取 30 帧，用 COLMAP 共用内参、穷举匹配和增量建图解算。`--joint` 把两段视频一起建图，与 Worker 对一次上传的处理相同；默认只用训练帧建图，再把评估帧配准到这张固定的图上。训练时文件按名称重排，使 Brush 每 N 张取一张的评估分组恰好是评估帧，渲染结果另存后重新打分。整幅 PSNR 被训练视频从未看见的区域主导，因此另报「可见区域」指标：用评估帧已配准特征点的深度（最近邻插值）把像素反投影到三维，落在任一训练相机视锥内的像素计入。这是 Nerfbusters 可见性掩码的近似，不能区分遮挡。整幅打分与 Brush 自报的 PSNR 相差 0.001 dB；同一配置重复训练在 GPU 上约有 0.5 dB 的波动，单场景差异小于此值不作结论。数据为 [Nerfbusters](https://github.com/ethanweber/nerfbusters) 公开的 12 个场景，测量使用 RTX 4060 Laptop GPU（8 GiB）、COLMAP 4.2.0 CUDA 版和 Brush v0.3.0。
+
+```sh
+# 固定训练图配准评估帧，再训练三组步数
+.venv/bin/python -m experiments.offpath captures/car/car.mp4 captures/car/car-eval.mp4 trials/car --trials s5k,s15k,s15k_stop50
+# 与 Worker 相同的联合建图，加宽基线 SIFT；--coverage 比较是否用评估轨迹的一半视角训练
+.venv/bin/python -m experiments.offpath captures/car/car.mp4 captures/car/car-eval.mp4 trials/car-wide --joint --wide --coverage
+```
+
+### 位姿配准
+
+训练视频的帧在所有设置下几乎全部配准（12 个场景中 10 个 80/80），换成顺序匹配或全局建图（COLMAP 4 内置 GLOMAP）后，固定图上配准的评估帧都不多于穷举增量建图（只有 flowers 的顺序匹配多 1 帧），全局建图在 car 上只剩 5/30。瓶颈是换了高度的视角：下表为评估视频 30 帧中进入最大模型的数量，9 个场景合计从固定图 94/270、联合建图 141/270 提高到宽基线 SIFT 228/270（84%）。宽基线结果按相邻帧位移检查，228 帧中 1 帧的位置跳变可疑；平均重投影误差从 0.79 像素升至 1.11 像素，位姿耗时为联合建图的 0.9–3.3 倍。Worker 据此在配准不足入选视角 95% 时自动重试，取舍见[决策 0011](decisions/0011-wide-baseline-sift-retry.md)。用 Worker 的 `register_views` 对联合建图的 110 帧直接运行，art 从普通 SIFT 的 88 帧到重试后 110 帧（两轮共 254 秒），table 从 90 帧到 98 帧（177 秒）。
+
+| 场景 | 固定图 | 联合 | 联合 + 宽基线 | 位姿 s（联合 → 宽基线） |
+| --- | ---: | ---: | ---: | ---: |
+| aloe | 26 | 29 | 30 | 228 → 752 |
+| art | 6 | 8 | 30 | 147 → 197 |
+| car | 23 | 30 | 30 | 186 → 375 |
+| century | 3 | 13 | 30 | 174 → 150 |
+| flowers | 2 | 3 | 12 | 82 → 136 |
+| garbage | 10 | 25 | 30 | 204 → 328 |
+| picnic | 0 | 1 | 23 | 111 → 146 |
+| pipe | 16 | 22 | 25 | 109 → 297 |
+| table | 8 | 10 | 18 | 125 → 124 |
+
+pikachu、plant、roses 三个场景联合建图已配准 30/30，未列入。
+
+### 补拍另一高度的视角
+
+`--coverage` 在同一个联合 + 宽基线模型上训练两组 5000 步：一组只用训练视频的 80 帧，另一组再加评估视频中隔一帧取的视角；两组都只给评估视频剩下的那些帧打分，位姿、打分帧和步数相同。加入的视角来自另一高度，与打分帧在同一条轨迹上相邻，所以这里测的是「该高度有没有被拍到并配准」，不是任意新视角的画质。下表的「训练可见」只统计训练视频相机能看到的像素，排除了只有补拍视角才看得到的区域。
+
+| 场景 | 打分帧 | 补拍视角 | 整幅 PSNR | 整幅 SSIM | 训练可见 PSNR |
+| --- | ---: | ---: | --- | --- | --- |
+| aloe | 14 | 15 | 14.00 → 20.35 | 0.539 → 0.701 | 15.82 → 20.96 |
+| art | 14 | 15 | 12.23 → 16.05 | 0.420 → 0.550 | 12.58 → 15.97 |
+| car | 14 | 15 | 15.30 → 19.20 | 0.504 → 0.605 | 15.41 → 19.20 |
+| century | 14 | 15 | 13.03 → 20.02 | 0.442 → 0.664 | 13.58 → 20.41 |
+| garbage | 14 | 15 | 11.88 → 20.14 | 0.603 → 0.754 | 13.59 → 21.55 |
+| pipe | 12 | 13 | 18.19 → 20.03 | 0.580 → 0.632 | 18.24 → 20.05 |
+| table | 9 | 9 | 15.15 → 22.79 | 0.785 → 0.868 | 17.10 → 22.56 |
+| 均值 | | | 14.25 → 19.80 | 0.553 → 0.682 | 15.19 → 20.10 |
+
+7 个场景全部提升，幅度 1.8–8.3 dB，训练可见区域内也提升 1.8–8.0 dB，说明增益不只来自补上训练视频没看到的区域，也来自同一表面多了一个高度的约束。同一份数据里，换训练步数的均值差只有 0.6 dB，所以引导拍摄覆盖穹顶（[决策 0010](decisions/0010-dome-coverage-and-fixed-optics.md)）并让这些视角配准（[决策 0011](decisions/0011-wide-baseline-sift-retry.md)）是提升离轨画质的主要途径。art、century、picnic 在普通 SIFT 联合建图下只配准 1–13 帧评估视角，这些场景的增益依赖宽基线重试。
+
+### 训练步数
+
+7 个场景在固定图上配准的评估帧上比较 5000 步、15000 步，以及 15000 步并在第 7500 步停止增殖（`--growth-stop-iter`）。单元格为可见区域 PSNR / SSIM 与 Splat 数；最后一行为均值，训练耗时为 Brush 训练阶段的秒数。
+
+| 场景 | 评估帧 | 可见占比 | 5000 步 | 15000 步 | 15000 步，7500 步停止增殖 |
+| --- | ---: | ---: | --- | --- | --- |
+| aloe | 20 | 76% | 17.24 / 0.560 · 193,541 | 16.82 / 0.547 · 500,000 | 16.59 / 0.543 · 366,276 |
+| car | 20 | 95% | 15.17 / 0.511 · 89,593 | 14.95 / 0.487 · 500,000 | 15.04 / 0.493 · 244,124 |
+| garbage | 10 | 98% | 11.94 / 0.607 · 90,789 | 13.69 / 0.638 · 398,228 | 12.97 / 0.635 · 165,449 |
+| pikachu | 25 | 58% | 19.26 / 0.850 · 9,596 | 21.75 / 0.878 · 26,647 | 21.81 / 0.874 · 13,973 |
+| pipe | 16 | 100% | 20.04 / 0.620 · 60,487 | 20.29 / 0.633 · 425,432 | 20.15 / 0.629 · 129,819 |
+| plant | 19 | 87% | 18.21 / 0.785 · 21,537 | 18.64 / 0.793 · 41,277 | 18.46 / 0.782 · 27,832 |
+| roses | 20 | 92% | 19.00 / 0.767 · 22,908 | 18.91 / 0.772 · 84,200 | 19.10 / 0.780 · 37,667 |
+| 均值 | | | 17.26 / 0.671 · 69,778 · 121 s | 17.86 / 0.678 · 282,254 · 418 s | 17.73 / 0.677 · 140,734 · 383 s |
+
+15000 步平均高 0.60 dB，但只在 pikachu（+2.5 dB，5000 步时仅约 1 万个 Splat）和 garbage（+1.8 dB）上超过波动范围；aloe、car、roses 持平或略降，aloe 和 car 撞到 50 万上限。训练时间约为 3.5 倍，Splat 数约为 4 倍，CPU 打包耗时随之超线性增长，所以 Worker 保持 5000 步，见[决策 0008](decisions/0008-pose-and-brush-training-defaults.md)。在第 7500 步停止增殖与完整 15000 步的画质相差 0.13 dB，Splat 数少一半，可作为长训练（如剪枝前的 15000 步）减小模型的候选。
+
 ## 手机渲染测量
 
 在应用查看器的分享菜单选「测评渲染性能」，或在离线 HTML 的「查看」工具栏点「测评 120 帧」。查看器按同一动画轨迹采样，报告平均 FPS、p95 帧间隔、实际画布尺寸和渲染质量，并导出 JSON 记录。`first_viewer_frame_ms` 从本地 HTML 导航计到首个模型画面，排除了手机从 API 下载资产的时间。对每种机型和画质分别重复，并注明冷启动、已缓存资产或首次下载。Android 可在测试期间定期读取 `adb shell dumpsys meminfo dev.mobilegs.mobilegs` 的 TOTAL PSS，单独记录应用进程采样峰值和采样间隔；该值不包含独立的 WebView 渲染进程。
@@ -86,7 +149,7 @@ Sceaux Castle 的 11 张照片由 Pierre Moulon 拍摄。一次经真实 HTTP �
 ## 参考依据
 
 - Kerbl 等的 3DGS 从标定产生的稀疏点初始化，优化各向异性 Gaussian 并进行可见性排序渲染。课程评估应直接比较同一留出视角的渲染和原图。[SIGGRAPH 2023 原论文与代码](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/)
-- COLMAP 的命令行可分别运行特征提取、匹配、稀疏建图和去畸变。分开记录阶段可区别位姿失败和训练失败。同尺寸画面通过 `--ImageReader.single_camera 1` 共用内参，Worker 默认使用穷举匹配以在无词袋文件时完成闭环配准，可通过环境变量切回顺序匹配；取舍见[决策 0008](decisions/0008-pose-and-brush-training-defaults.md)。[COLMAP CLI](https://colmap.github.io/cli.html) · [匹配方式](https://colmap.github.io/tutorial.html)
+- COLMAP 的命令行可分别运行特征提取、匹配、稀疏建图和去畸变。分开记录阶段可区别位姿失败和训练失败。同尺寸画面通过 `--ImageReader.single_camera 1` 共用内参，Worker 默认使用穷举匹配以在无词袋文件时完成闭环配准，可通过环境变量切回顺序匹配；取舍见[决策 0008](decisions/0008-pose-and-brush-training-defaults.md)。视角漏配时改用仿射自适应与 DSP-SIFT 的宽基线提取重解，见[决策 0011](decisions/0011-wide-baseline-sift-retry.md)。[COLMAP CLI](https://colmap.github.io/cli.html) · [匹配方式](https://colmap.github.io/tutorial.html)
 - Splatfacto 的 CUDA 路线提供 Nerfstudio 评估和 Gaussian 导出。Brush 提供另一条可复现的 GPU 训练路径。[Splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html) · [ns-eval](https://docs.nerf.studio/reference/cli/ns_eval.html) · [Brush](https://github.com/ArthurBrussee/brush)
 - 单文件 SOG、独立查看器和 Streamed SOG 的交付形态不同。当前两档完整资产可以离线打开；大场景的分块、网络耗时和手机内存应另做对照。[SplatTransform](https://github.com/playcanvas/splat-transform) · [SuperSplat Viewer](https://github.com/playcanvas/supersplat-viewer)
 - Mobile-GS 把三阶球谐蒸馏为一阶，结合无排序渲染和量化，在 Snapdragon 8 Gen 3 上报告 116 FPS。流畅档据此只保留一阶球谐，但没有做蒸馏，画质损失需用留出视角测量。[arXiv 2603.11531](https://arxiv.org/abs/2603.11531)
