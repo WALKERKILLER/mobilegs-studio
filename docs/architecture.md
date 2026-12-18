@@ -20,9 +20,9 @@ flowchart LR
 | 目录 | 负责内容 | 对外契约 |
 | --- | --- | --- |
 | [mobile](../mobile/) | 引导拍摄、上传、实时预览、场景库、查看器界面和离线缓存 | 仅访问 API；WebView 只读本地场景文件；姿态经平台通道 `mobilegs/attitude` 读取 |
-| [admin](../admin/src/main.tsx) | 节点地址和凭据、连通性、调度开关、任务队列 | 同源 `/v1/admin` |
-| [server](../server/api.py) | 场景、持久队列、授权、资产回收、选区导出和公开链接 | 启动后 `/docs` 提供 OpenAPI |
-| [worker](../worker/api.py) | 取帧、SfM、训练、实时预览、资产转换和[空间工具](../worker/viewer-tools.js) | `/v1/health`、幂等的 `/v1/runs/{id}` |
+| [admin](../admin/src/App.tsx) | 运维中台：概览、SSH/直连节点接入与环境部署、任务队列、Web 上传、实时 3D 预览与产物查看 | 同源 `/v1/admin` |
+| [server](../server/api.py) | 场景、持久队列、授权、SSH 隧道与部署托管（[ssh_nodes.py](../server/ssh_nodes.py)）、资产回收、选区导出和公开链接 | 启动后 `/docs` 提供 OpenAPI |
+| [worker](../worker/api.py) | 取帧、SfM、训练、实时预览、资产转换和[空间工具](../worker/viewer-tools.js) | `/v1/health`（含 GPU/繁忙态）、幂等的 `/v1/runs/{id}` |
 | [shared](../shared/protocol.py) | 两个 Python 进程的协议常量、大小限制、认证和 SQLite 连接 | 修改会触发跨端门控 |
 | [experiments](../experiments/compare.py) | 固定输入、留出集、消融和结果汇总 | [实验路线](research.md) |
 
@@ -30,7 +30,7 @@ flowchart LR
 
 API 用 SQLite WAL 保存场景及当前尝试的 UUID。提交时验证素材、完成压缩包，再把任务置为排队。调度器将尝试绑定到一个节点，通过相同 UUID 检查远端状态。一个 Worker 同时接收一次重建，繁忙时返回 409。关闭节点的接单开关后，已绑定的任务继续轮询。API 重启可从数据库继续同步，Worker 重启会把中断任务标为失败，重试使用新的尝试 ID。训练、转换工具通过固定参数列表启动。
 
-工作空间面向共享同一场景库的课程小组。客户端、管理员、Worker 使用独立凭据。面板输入的 Worker 凭据保存在 API 进程内存中；重启后可重新输入，或通过按源地址绑定的环境配置恢复。节点地址不会出现在手机 API 中。公开分享由场景所有工作空间成员显式开启，可以撤销。公开文件被下载后，关闭链接只影响后续请求。
+工作空间面向共享同一场景库的课程小组。客户端、管理员、Worker 使用独立凭据。面板输入的 Worker 凭据与一次性 SSH 密码只保存在 API 进程内存中，绝不写入 SQLite 或回传任何接口；重启后可重新输入，或通过按源地址绑定的环境配置恢复。远程无域名 GPU 机可通过 SSH 托管模式自动执行 [bootstrap-worker.sh](../scripts/bootstrap-worker.sh) 并建立本地 `ssh -N -L` 加密回环隧道，取舍见[决策 0014](decisions/0014-ssh-loopback-worker-provisioning.md)。节点地址不会出现在手机 API 中。公开分享由场景所有工作空间成员或管理员显式开启，可以撤销。公开文件被下载后，关闭链接只影响后续请求。
 
 ## 引导拍摄
 
@@ -38,7 +38,7 @@ API 用 SQLite WAL 保存场景及当前尝试的 UUID。提交时验证素材�
 
 ## 实时预览
 
-Worker 在运行目录原子写入 `preview.json`，每次合并字段并递增 `rev`；选帧后另写入 `views.jpg` 缩略图拼版。预览依次包含候选与入选帧、已配准相机位姿与稀疏点，以及 Brush 按训练步数导出的快照。点云以中位点为原点、相机平均上方向为 +Y、90 分位半径为单位，每点 11 字节，最多 6,000 点。Worker 的运行状态带当前 `rev`，API 轮询到更新后转存到场景目录，手机通过 `/v1/scenes/{id}/preview/{preview.json|views.jpg}` 读取。预览失败不影响重建，下一次轮询重试。
+Worker 在运行目录原子写入 `preview.json`，每次合并字段并递增 `rev`；选帧后另写入 `views.jpg` 缩略图拼版。预览依次包含候选与入选帧、已配准相机位姿与稀疏点，以及 Brush 按训练步数导出的快照。点云以中位点为原点、相机平均上方向为 +Y、90 分位半径为单位，每点 11 字节，最多 6,000 点。Worker 的运行状态带当前 `rev`，API 轮询到更新后转存到场景目录，手机通过 `/v1/scenes/{id}/preview/{preview.json|views.jpg}` 读取，管理后台通过 `/v1/admin/scenes/{id}/preview/{preview.json|views.jpg}` 读取。预览失败不影响重建，下一次轮询重试。
 
 ## 资产与坐标
 

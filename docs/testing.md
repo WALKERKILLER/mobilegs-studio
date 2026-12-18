@@ -16,6 +16,7 @@ Name the behavior or invariant at risk before writing a test. Choose the lowest 
 ## Test topology
 
 - `tests/test_reconstruction.py` exercises API, Worker, private assets, retry, cancellation and model selection on disposable storage.
+- `tests/test_admin_console.py` exercises legacy `nodes` DB migration, SSH node validation, managed tunnel/provision lifecycle, secret non-persistence, Worker `/v1/health` telemetry, and `/v1/admin` scene upload/preview/asset/sharing parity.
 - `tests/test_ci.py` checks branch and path routing.
 - `mobile/test/` tests settings and adaptive navigation through the Flutter widgets, and the guided-capture tracking, coverage and readiness rules in `scan_test.dart`.
 - Reconstructing a public capture, installing an APK and opening a downloaded viewer on a device are integration checks outside the CPU-only PR lane. See the [course evidence](research.md).

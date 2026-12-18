@@ -21,6 +21,7 @@ PRODUCT = (
     "shared",
     "worker",
     "requirements.txt",
+    "scripts/bootstrap-worker.sh",
     "docs/development.md",
 )
 

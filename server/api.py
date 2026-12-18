@@ -14,10 +14,18 @@ from zipfile import ZipFile
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, FiniteFloat, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    FiniteFloat,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from starlette.background import BackgroundTask
 
 from server.crop import subset
+from server.ssh_nodes import SshConfig, SshNodeManager, allocate_local_port
 from shared.protocol import (
     ASSETS,
     FINISHED,
@@ -35,6 +43,7 @@ from shared.protocol import (
 
 ROOT = Path(os.getenv("MGS_API_DIR", ".mobilegs/api")).resolve()
 session_keys: dict[str, str] = {}
+ssh_manager = SshNodeManager()
 PUBLIC_FIELDS = "id,name,stage,error,method,budget,prune,created"
 
 
@@ -56,40 +65,67 @@ class Scene(Name):
     prune: bool = False
 
 
+def _validate_origin_url(text: str) -> str:
+    u = urlsplit(text.strip())
+    port = u.port
+    if (
+        not u.hostname
+        or u.username is not None
+        or u.password is not None
+        or u.path not in ("", "/")
+        or u.query
+        or u.fragment
+        or port == 0
+    ):
+        raise ValueError("请填写 Worker 的源地址，例如 https://gpu.example.org")
+    try:
+        local = ipaddress.ip_address(u.hostname).is_loopback
+    except ValueError:
+        local = u.hostname == "localhost"
+    if u.scheme != "https" and not (local and u.scheme == "http"):
+        raise ValueError("远程节点请使用 HTTPS；HTTP 只用于本机回环地址")
+    return f"{u.scheme}://{u.netloc.lower()}"
+
+
 class Node(Name):
-    origin: str = Field(max_length=512)
+    transport: Literal["direct", "ssh"] = "direct"
+    origin: str = Field(default="", max_length=512)
     enabled: bool = True
     credential: SecretStr | None = Field(default=None, max_length=256)
+    ssh: SshConfig | None = None
 
-    @field_validator("origin")
-    @classmethod
-    def validate_origin(cls, text):
-        u = urlsplit(text.strip())
-        port = u.port
-        if (
-            not u.hostname
-            or u.username is not None
-            or u.password is not None
-            or u.path not in ("", "/")
-            or u.query
-            or u.fragment
-            or port == 0
-        ):
-            raise ValueError("请填写 Worker 的源地址，例如 https://gpu.example.org")
-        try:
-            local = ipaddress.ip_address(u.hostname).is_loopback
-        except ValueError:
-            local = u.hostname == "localhost"
-        if u.scheme != "https" and not (local and u.scheme == "http"):
-            raise ValueError("远程节点请使用 HTTPS；HTTP 只用于本机回环地址")
-        return f"{u.scheme}://{u.netloc.lower()}"
+    @model_validator(mode="after")
+    def validate_transport(self):
+        if self.transport == "ssh":
+            if self.ssh is None:
+                raise ValueError("SSH 节点必须填写服务器连接信息")
+            if self.ssh.local_port is not None:
+                self.origin = f"http://127.0.0.1:{self.ssh.local_port}"
+            else:
+                self.origin = ""
+            return self
+        self.ssh = None
+        self.origin = _validate_origin_url(self.origin)
+        return self
+
+
+class ProvisionRequest(BaseModel):
+    ssh_password: SecretStr | None = Field(default=None, max_length=256)
+    credential: SecretStr | None = Field(default=None, max_length=256)
+    steps: int = Field(default=5000, ge=100, le=30000)
+
+
+class TunnelRequest(BaseModel):
+    action: Literal["connect", "disconnect"] = "connect"
+    ssh_password: SecretStr | None = Field(default=None, max_length=256)
 
 
 def initialize():
     ROOT.mkdir(parents=True, exist_ok=True)
     with database(ROOT) as db:
         db.executescript("""PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,name TEXT,origin TEXT UNIQUE,enabled INTEGER);
+            CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,name TEXT,origin TEXT UNIQUE,enabled INTEGER,
+            transport TEXT NOT NULL DEFAULT 'direct',ssh_config TEXT);
             CREATE TABLE IF NOT EXISTS scenes(id TEXT PRIMARY KEY,name TEXT,stage TEXT,error TEXT,method TEXT,budget INTEGER,
             prune INTEGER NOT NULL DEFAULT 0,created TEXT DEFAULT CURRENT_TIMESTAMP,run TEXT,node TEXT REFERENCES nodes(id));
             CREATE TABLE IF NOT EXISTS history(id TEXT,run TEXT,stage TEXT,at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -98,10 +134,15 @@ def initialize():
             CREATE TABLE IF NOT EXISTS published(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS cleanup(origin TEXT,run TEXT PRIMARY KEY);
         """)
-        # Databases created before the pruning option keep working without it.
+        # Databases created before the pruning option or SSH transport keep working without them.
         columns = {c["name"] for c in db.execute("PRAGMA table_info(scenes)")}
         if "prune" not in columns:
             db.execute("ALTER TABLE scenes ADD COLUMN prune INTEGER NOT NULL DEFAULT 0")
+        node_columns = {c["name"] for c in db.execute("PRAGMA table_info(nodes)")}
+        if "transport" not in node_columns:
+            db.execute("ALTER TABLE nodes ADD COLUMN transport TEXT NOT NULL DEFAULT 'direct'")
+        if "ssh_config" not in node_columns:
+            db.execute("ALTER TABLE nodes ADD COLUMN ssh_config TEXT")
 
 
 def scene(db, key):
@@ -163,20 +204,35 @@ def tick():
     for node in nodes:
         with database(ROOT) as db:
             db.execute("BEGIN IMMEDIATE")
+            fresh_node = db.execute(
+                "SELECT * FROM nodes WHERE id=?", (node["id"],)
+            ).fetchone()
+            if not fresh_node:
+                continue
             row = db.execute(
                 "SELECT * FROM scenes WHERE node=? AND stage NOT IN (?,?,?) LIMIT 1",
-                (node["id"], *FINISHED),
+                (fresh_node["id"], *FINISHED),
             ).fetchone()
-            if not row and node["enabled"]:
+            is_ssh = (fresh_node["transport"] or "direct") == "ssh"
+            can_claim = bool(fresh_node["enabled"]) and (
+                not is_ssh
+                or (
+                    ssh_manager.tunnel_active(fresh_node["id"])
+                    and _has_credential(fresh_node["origin"])
+                )
+            )
+            if not row and can_claim:
                 row = db.execute(
                     "SELECT * FROM scenes WHERE stage='queued' AND node IS NULL ORDER BY created,rowid LIMIT 1"
                 ).fetchone()
                 if row:
                     db.execute(
-                        "UPDATE scenes SET node=? WHERE id=?", (node["id"], row["id"])
+                        "UPDATE scenes SET node=? WHERE id=?",
+                        (fresh_node["id"], row["id"]),
                     )
         if not row:
             continue
+        node = fresh_node
         key = row["id"]
         run = row["run"]
         url = "/v1/runs/" + run
@@ -314,6 +370,7 @@ async def lifespan(_):
     yield
     stop.set()
     thread.join(timeout=6)
+    ssh_manager.close_all()
 
 
 app = FastAPI(title="MobileGS Studio", version="1.0", lifespan=lifespan)
@@ -322,6 +379,7 @@ admin = APIRouter(prefix="/v1/admin", dependencies=[Depends(require("ADMIN"))])
 
 
 @mobile.get("/capture-limits")
+@admin.get("/capture-limits")
 def capture_limits():
     return {
         "images": sorted(IMAGE_TYPES),
@@ -341,7 +399,6 @@ def public(row):
 
 
 @mobile.get("")
-@admin.get("/scenes")
 def scenes():
     with database(ROOT) as db:
         return [
@@ -352,7 +409,27 @@ def scenes():
         ]
 
 
+@admin.get("/scenes")
+def admin_scenes():
+    with database(ROOT) as db:
+        published_ids = {
+            r["id"] for r in db.execute("SELECT id FROM published")
+        }
+        rows = db.execute(
+            f"SELECT {PUBLIC_FIELDS},run,node FROM scenes ORDER BY created DESC,rowid DESC"
+        ).fetchall()
+    return [
+        {
+            **public(r),
+            "node": r["node"],
+            "published": r["id"] in published_ids,
+        }
+        for r in rows
+    ]
+
+
 @mobile.post("", status_code=201)
+@admin.post("/scenes", status_code=201)
 def create(body: Scene):
     key = uuid4().hex
     with database(ROOT) as db:
@@ -364,6 +441,7 @@ def create(body: Scene):
 
 
 @mobile.put("/{scene_id}/media/{index}")
+@admin.put("/scenes/{scene_id}/media/{index}")
 async def upload(
     scene_id: UUID, index: int, request: Request, ext: str = Query(max_length=6)
 ):
@@ -396,6 +474,7 @@ async def upload(
 
 
 @mobile.post("/{scene_id}/submit")
+@admin.post("/scenes/{scene_id}/submit")
 def submit(scene_id: UUID):
     key = scene_id.hex
     root = ROOT / key
@@ -424,6 +503,7 @@ def submit(scene_id: UUID):
 
 
 @mobile.patch("/{scene_id}")
+@admin.patch("/scenes/{scene_id}")
 def rename(scene_id: UUID, body: Name):
     with database(ROOT) as db:
         scene(db, scene_id.hex)
@@ -456,6 +536,18 @@ def asset_directory(row):
     return attempt if attempt.is_dir() else path
 
 
+def _read_metrics(row):
+    if row["stage"] != "ready":
+        return None
+    path = asset_directory(row) / "metrics.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 @mobile.get("/{scene_id}")
 def details(scene_id: UUID):
     with database(ROOT) as db:
@@ -479,6 +571,36 @@ def details(scene_id: UUID):
     return result
 
 
+@admin.get("/scenes/{scene_id}")
+def admin_details(scene_id: UUID):
+    with database(ROOT) as db:
+        row = scene(db, scene_id.hex)
+        result = public(row)
+        result["node"] = row["node"]
+        is_pub = bool(
+            db.execute("SELECT 1 FROM published WHERE id=?", (scene_id.hex,)).fetchone()
+        )
+        result["published"] = is_pub
+        result["public_path"] = f"/v1/public/{scene_id.hex}" if is_pub else None
+        result["history"] = [
+            dict(r)
+            for r in db.execute(
+                "SELECT stage,at FROM history WHERE id=? AND run=? ORDER BY rowid",
+                (scene_id.hex, row["run"]),
+            )
+        ]
+    result["assets"] = (
+        [
+            {"name": name, "bytes": (asset_directory(row) / name).stat().st_size}
+            for name in ASSETS
+        ]
+        if row["stage"] == "ready"
+        else []
+    )
+    result["metrics"] = _read_metrics(row)
+    return result
+
+
 @mobile.post("/{scene_id}/retry")
 @admin.post("/scenes/{scene_id}/retry")
 def retry(scene_id: UUID):
@@ -497,6 +619,7 @@ def retry(scene_id: UUID):
 
 
 @mobile.delete("/{scene_id}")
+@admin.delete("/scenes/{scene_id}")
 def remove(scene_id: UUID):
     key = scene_id.hex
     with database(ROOT) as db:
@@ -512,6 +635,7 @@ def remove(scene_id: UUID):
 
 
 @mobile.get("/{scene_id}/preview/{name}")
+@admin.get("/scenes/{scene_id}/preview/{name}")
 def live_preview(scene_id: UUID, name: Literal["preview.json", "views.jpg"]):
     with database(ROOT) as db:
         row = scene(db, scene_id.hex)
@@ -522,6 +646,7 @@ def live_preview(scene_id: UUID, name: Literal["preview.json", "views.jpg"]):
 
 
 @mobile.get("/{scene_id}/assets/{name}")
+@admin.get("/scenes/{scene_id}/assets/{name}")
 def asset(scene_id: UUID, name: str):
     with database(ROOT) as db:
         row = scene(db, scene_id.hex)
@@ -534,28 +659,173 @@ def asset(scene_id: UUID, name: str):
     )
 
 
+def _has_credential(origin: str) -> bool:
+    if session_keys.get(origin):
+        return True
+    try:
+        return bool(json.loads(os.environ.get("MGS_NODE_KEYS", "{}")).get(origin))
+    except ValueError:
+        return False
+
+
+def _env_node_key_ports() -> set[int]:
+    ports: set[int] = set()
+    try:
+        mapping = json.loads(os.environ.get("MGS_NODE_KEYS", "{}"))
+    except ValueError:
+        return ports
+    if isinstance(mapping, dict):
+        for origin in mapping:
+            if isinstance(origin, str):
+                port = urlsplit(origin).port
+                if port:
+                    ports.add(port)
+    return ports
+
+
+def _reserved_local_ports(db) -> set[int]:
+    used = _env_node_key_ports()
+    for r in db.execute("SELECT origin,ssh_config FROM nodes"):
+        port = urlsplit(r["origin"]).port
+        if port:
+            used.add(port)
+        if r["ssh_config"]:
+            try:
+                lp = json.loads(r["ssh_config"]).get("local_port")
+                if isinstance(lp, int):
+                    used.add(lp)
+            except ValueError:
+                pass
+    return used
+
+
+def _parse_ssh_config(raw: str | None) -> SshConfig | None:
+    if not raw:
+        return None
+    return SshConfig.model_validate(json.loads(raw))
+
+
 @admin.get("/nodes")
 def nodes():
     with database(ROOT) as db:
-        return [dict(row) for row in db.execute("SELECT * FROM nodes ORDER BY name")]
+        rows = db.execute("SELECT * FROM nodes ORDER BY name").fetchall()
+        active_map = {
+            r["node"]: (r["id"], r["name"], r["stage"])
+            for r in db.execute(
+                "SELECT id,name,stage,node FROM scenes WHERE node IS NOT NULL AND stage NOT IN (?,?,?)",
+                FINISHED,
+            )
+        }
+    out = []
+    for row in rows:
+        item = {
+            "id": row["id"],
+            "name": row["name"],
+            "origin": row["origin"],
+            "enabled": bool(row["enabled"]),
+            "transport": row["transport"] or "direct",
+            "ssh": json.loads(row["ssh_config"]) if row["ssh_config"] else None,
+            "has_credential": _has_credential(row["origin"]),
+            "tunnel_active": ssh_manager.tunnel_active(row["id"]),
+            "provision_status": ssh_manager.provision_state(row["id"])["status"],
+        }
+        if row["id"] in active_map:
+            sid, sname, sstage = active_map[row["id"]]
+            item["active_scene"] = {"id": sid, "name": sname, "stage": sstage}
+        else:
+            item["active_scene"] = None
+        out.append(item)
+    return out
 
 
 @admin.post("/nodes", status_code=201)
 def add_node(body: Node):
     key = uuid4().hex
     with database(ROOT) as db:
+        db.execute("BEGIN IMMEDIATE")
+        ssh_json = None
+        origin = body.origin
+        if body.transport == "ssh":
+            assert body.ssh is not None
+            cfg = body.ssh.model_copy()
+            if cfg.local_port is None:
+                cfg.local_port = allocate_local_port(_reserved_local_ports(db))
+            elif cfg.local_port in _env_node_key_ports():
+                raise HTTPException(409, "所选本地端口与环境预配置节点冲突，请留空自动分配")
+            origin = f"http://127.0.0.1:{cfg.local_port}"
+            ssh_json = cfg.model_dump_json()
         if not db.execute(
-            "INSERT OR IGNORE INTO nodes VALUES (?,?,?,?)",
-            (key, body.name, body.origin, body.enabled),
+            "INSERT OR IGNORE INTO nodes(id,name,origin,enabled,transport,ssh_config) VALUES (?,?,?,?,?,?)",
+            (key, body.name, origin, int(body.enabled), body.transport, ssh_json),
         ).rowcount:
             raise HTTPException(409, "已有节点使用这个地址")
     if body.credential:
-        session_keys[body.origin] = body.credential.get_secret_value()
-    return {"id": key}
+        session_keys[origin] = body.credential.get_secret_value()
+    return {"id": key, "origin": origin}
 
 
 @admin.put("/nodes/{node_id}")
 def edit_node(node_id: UUID, body: Node):
+    old_origin = None
+    origin_changed = False
+    ssh_changed = False
+    with database(ROOT) as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute(
+            "SELECT origin,transport,ssh_config FROM nodes WHERE id=?", (node_id.hex,)
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404)
+        old_origin = existing["origin"]
+        ssh_json = None
+        origin = body.origin
+        if body.transport == "ssh":
+            assert body.ssh is not None
+            cfg = body.ssh.model_copy()
+            prev_cfg = _parse_ssh_config(existing["ssh_config"])
+            if cfg.local_port is None:
+                cfg.local_port = (
+                    prev_cfg.local_port
+                    if prev_cfg and prev_cfg.local_port
+                    else allocate_local_port(_reserved_local_ports(db))
+                )
+            elif (
+                (not prev_cfg or cfg.local_port != prev_cfg.local_port)
+                and cfg.local_port in _env_node_key_ports()
+            ):
+                raise HTTPException(409, "所选本地端口与环境预配置节点冲突，请更换端口")
+            origin = f"http://127.0.0.1:{cfg.local_port}"
+            ssh_json = cfg.model_dump_json()
+        origin_changed = old_origin != origin
+        ssh_changed = (existing["ssh_config"] != ssh_json) or (
+            existing["transport"] != body.transport
+        )
+        if (origin_changed or ssh_changed) and ssh_manager.provision_state(node_id.hex)["status"] == "running":
+            raise HTTPException(409, "节点正在部署环境，完成后才能更换连接配置")
+        if (origin_changed or ssh_changed) and db.execute(
+            "SELECT 1 FROM scenes WHERE node=? AND stage NOT IN (?,?,?)",
+            (node_id.hex, *FINISHED),
+        ).fetchone():
+            raise HTTPException(409, "节点正在重建，完成后才能更换连接配置")
+        if not db.execute(
+            "UPDATE OR IGNORE nodes SET name=?,origin=?,enabled=?,transport=?,ssh_config=? WHERE id=?",
+            (body.name, origin, int(body.enabled), body.transport, ssh_json, node_id.hex),
+        ).rowcount:
+            raise HTTPException(409, "已有节点使用这个地址")
+    if ssh_changed or origin_changed:
+        ssh_manager.stop_tunnel(node_id.hex)
+    if body.credential:
+        session_keys[origin] = body.credential.get_secret_value()
+    elif (origin_changed or ssh_changed) and old_origin in session_keys:
+        # Never redirect an existing host's bearer token to a new SSH target or origin.
+        session_keys.pop(old_origin, None)
+    return {"id": node_id.hex, "origin": origin}
+
+
+@admin.delete("/nodes/{node_id}")
+def delete_node(node_id: UUID):
+    if ssh_manager.provision_state(node_id.hex)["status"] == "running":
+        raise HTTPException(409, "节点正在部署环境，请等待部署结束后再删除")
     with database(ROOT) as db:
         db.execute("BEGIN IMMEDIATE")
         existing = db.execute(
@@ -563,22 +833,16 @@ def edit_node(node_id: UUID, body: Node):
         ).fetchone()
         if not existing:
             raise HTTPException(404)
-        if (
-            existing["origin"] != body.origin
-            and db.execute(
-                "SELECT 1 FROM scenes WHERE node=? AND stage NOT IN (?,?,?)",
-                (node_id.hex, *FINISHED),
-            ).fetchone()
-        ):
-            raise HTTPException(409, "节点正在重建，完成后才能更换地址")
-        if not db.execute(
-            "UPDATE OR IGNORE nodes SET name=?,origin=?,enabled=? WHERE id=?",
-            (body.name, body.origin, body.enabled, node_id.hex),
-        ).rowcount:
-            raise HTTPException(409, "已有节点使用这个地址")
-    if body.credential:
-        session_keys[body.origin] = body.credential.get_secret_value()
-    return {"id": node_id.hex}
+        if db.execute(
+            "SELECT 1 FROM scenes WHERE node=? AND stage NOT IN (?,?,?)",
+            (node_id.hex, *FINISHED),
+        ).fetchone():
+            raise HTTPException(409, "节点正在重建，请先停止任务再删除")
+        db.execute("UPDATE scenes SET node=NULL WHERE node=?", (node_id.hex,))
+        db.execute("DELETE FROM nodes WHERE id=?", (node_id.hex,))
+    ssh_manager.forget_node(node_id.hex)
+    session_keys.pop(existing["origin"], None)
+    return {"removed": True}
 
 
 @admin.post("/nodes/{node_id}/probe")
@@ -598,7 +862,88 @@ def probe_node(node_id: UUID):
         raise HTTPException(
             502, "无法连接节点。请检查地址，并确认 Worker 正在运行"
         ) from exc
-    return {"connected": True, "trainer": info.get("trainer")}
+    return {
+        "connected": True,
+        "trainer": info.get("trainer"),
+        "pruning": bool(info.get("pruning", False)),
+        "busy": bool(info.get("busy", False)),
+        "active_run": info.get("active_run"),
+        "gpu": info.get("gpu"),
+        "splat_gpu": info.get("splat_gpu"),
+    }
+
+
+@admin.post("/nodes/{node_id}/provision")
+def start_node_provision(node_id: UUID, body: ProvisionRequest):
+    with database(ROOT) as db:
+        row = db.execute(
+            "SELECT origin,transport,ssh_config FROM nodes WHERE id=?", (node_id.hex,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404)
+    if (row["transport"] or "direct") != "ssh" or not row["ssh_config"]:
+        raise HTTPException(400, "只有 SSH 接入类型的节点支持自动环境部署")
+    cfg = _parse_ssh_config(row["ssh_config"])
+    assert cfg is not None
+    origin = row["origin"]
+    expected_ssh_json = row["ssh_config"]
+    provided_key = (
+        body.credential.get_secret_value()
+        if body.credential
+        else session_keys.get(origin)
+    )
+    password = body.ssh_password.get_secret_value() if body.ssh_password else None
+
+    def node_still_matches() -> bool:
+        with database(ROOT) as db:
+            cur = db.execute(
+                "SELECT origin,ssh_config FROM nodes WHERE id=?", (node_id.hex,)
+            ).fetchone()
+        return bool(cur and cur["origin"] == origin and cur["ssh_config"] == expected_ssh_json)
+
+    def register_key(resolved_key: str) -> None:
+        session_keys[origin] = resolved_key
+
+    return ssh_manager.start_provision(
+        node_id.hex,
+        cfg,
+        password=password,
+        worker_key=provided_key,
+        steps=body.steps,
+        is_valid=node_still_matches,
+        on_ready=register_key,
+    )
+
+
+@admin.get("/nodes/{node_id}/provision")
+def get_node_provision(node_id: UUID):
+    with database(ROOT) as db:
+        if not db.execute("SELECT 1 FROM nodes WHERE id=?", (node_id.hex,)).fetchone():
+            raise HTTPException(404)
+    return ssh_manager.provision_state(node_id.hex)
+
+
+@admin.post("/nodes/{node_id}/tunnel")
+def manage_node_tunnel(node_id: UUID, body: TunnelRequest):
+    with database(ROOT) as db:
+        row = db.execute(
+            "SELECT origin,transport,ssh_config FROM nodes WHERE id=?", (node_id.hex,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404)
+    if (row["transport"] or "direct") != "ssh" or not row["ssh_config"]:
+        raise HTTPException(400, "只有 SSH 接入类型的节点使用隧道管理")
+    cfg = _parse_ssh_config(row["ssh_config"])
+    assert cfg is not None
+    if body.action == "disconnect":
+        ssh_manager.stop_tunnel(node_id.hex)
+        return {"tunnel_active": False, "origin": row["origin"]}
+    password = body.ssh_password.get_secret_value() if body.ssh_password else None
+    try:
+        ssh_manager.start_tunnel(node_id.hex, cfg, password=password)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return {"tunnel_active": True, "origin": row["origin"]}
 
 
 class Box(BaseModel):
@@ -633,6 +978,7 @@ def crop(scene_id: UUID, box: Box):
 
 
 @mobile.put("/{scene_id}/sharing")
+@admin.put("/scenes/{scene_id}/sharing")
 def sharing(scene_id: UUID, enabled: bool):
     with database(ROOT) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -660,6 +1006,7 @@ def public_view(scene_id: UUID):
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox allow-scripts allow-downloads",
         },
     )
 

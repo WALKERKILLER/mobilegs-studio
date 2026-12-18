@@ -15,6 +15,7 @@ class ScopeTests(unittest.TestCase):
             lanes(["mobile/pubspec.lock", "worker/pipeline.py"]), {"backend", "mobile"}
         )
         self.assertEqual(lanes(["worker/viewer-tools.js"]), {"backend", "mobile"})
+        self.assertEqual(lanes(["scripts/bootstrap-worker.sh"]), {"backend"})
         self.assertEqual(lanes(["server/api.py"]), all_lanes)
         self.assertEqual(lanes([], full=True), all_lanes)
 

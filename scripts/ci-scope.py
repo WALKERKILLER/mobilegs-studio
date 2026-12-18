@@ -38,7 +38,7 @@ def lanes(paths, full=False):
             )
         ):
             return LANES
-        if path == "scripts/release.py":
+        if path in ("scripts/release.py", "scripts/bootstrap-worker.sh"):
             result.add("backend")
         if path.startswith(
             ("server/", "worker/", "tests/", "experiments/", "requirements")
