@@ -286,7 +286,10 @@ def scene_geometry(text):
 
 
 def extract_frames(clip, target, budget):
-    """Sample candidates over the whole clip and return its duration in seconds."""
+    """Sample candidates over the whole clip and return its duration in seconds.
+
+    Keeps the full view budget regardless of clip length (decisions 0008, 0012).
+    """
     probe = json.loads(
         subprocess.check_output(
             [
@@ -308,18 +311,23 @@ def extract_frames(clip, target, budget):
             timeout=30,
         )
     )
-    if not probe["streams"]:
+    streams = probe.get("streams") or []
+    if not streams:
         raise ValueError("素材中没有视频画面")
-    duration = float(probe["format"]["duration"])
+    duration = float(probe.get("format", {}).get("duration", 0))
     if not 0 < duration <= 600:
         raise ValueError("请上传十分钟以内的视频")
     candidate_limit = CANDIDATES_PER_VIEW * budget
     fps = min(MAX_CANDIDATE_FPS, candidate_limit / duration)
-    # Avoid repeating low-rate input frames. ffprobe reports an unknown rate as 0/0.
-    rate = probe["streams"][0]["avg_frame_rate"]
-    numerator, denominator = map(int, rate.split("/"))
-    if numerator > 0 and denominator > 0:
-        fps = min(fps, numerator / denominator)
+    # Avoid repeating low-rate input frames; unknown rates ("0/0", "N/A", missing) stay uncapped.
+    rate = streams[0].get("avg_frame_rate") or ""
+    if "/" in rate:
+        try:
+            numerator, denominator = map(int, rate.split("/", 1))
+        except ValueError:
+            numerator = denominator = 0
+        if numerator > 0 and denominator > 0:
+            fps = min(fps, numerator / denominator)
     target.mkdir()
     run(
         "ffmpeg",

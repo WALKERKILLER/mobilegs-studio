@@ -34,8 +34,19 @@ String captureResolutionLabel(ResolutionPreset preset) => switch (preset) {
 /// Frame rate asked of the camera. A frame cannot expose for longer than its
 /// frame period, so 60 fps keeps exposures within 1/60 s where indoor auto
 /// exposure at 30 fps often runs to 1/30 s. The plugin cannot set the shutter
-/// itself, and CameraX picks the nearest rate the device supports.
-const captureFps = 60;
+/// itself; on Android `camera_android_camerax` applies `fps` via Camera2Interop
+/// (`CONTROL_AE_TARGET_FPS_RANGE`) and keeps the last non-null range across
+/// re-initialisations, so Android falls back to [fallbackCaptureFps] instead of
+/// `null`.
+const captureFps = 60, fallbackCaptureFps = 30;
+
+/// Target frame rate to pass to [CameraController].
+int? requestedCaptureFps({required bool fastFrames, required bool android}) =>
+    fastFrames ? captureFps : (android ? fallbackCaptureFps : null);
+
+/// Fallback upload limit used when the server's `/capture-limits` response has
+/// not arrived yet, matching `shared/protocol.py`'s 512 MiB limit.
+const defaultMaxUploadBytes = 512 * 1024 * 1024;
 
 /// Video bit rate for each preset, in bits per second.
 int captureBitrate(ResolutionPreset preset) => switch (preset) {
@@ -49,13 +60,20 @@ int captureBitrate(ResolutionPreset preset) => switch (preset) {
 int recordingLimit(int maxBytes, ResolutionPreset preset) =>
     (maxBytes * 8 * .9 / captureBitrate(preset)).floor();
 
+/// Countdown prompt shown during the last 15 seconds before auto-stop, or null.
+String? recordingCountdownNotice(int elapsed, int limit) {
+  final remaining = limit - elapsed;
+  if (remaining > 15) return null;
+  return remaining > 0 ? '还剩 $remaining 秒，到时自动结束录像' : '正在结束录像';
+}
+
 /// A camera that coaches a reconstruction-grade capture: a dial fills as the
 /// phone circles the subject, tracked texture shows how well each view
 /// overlaps the last one, and photos take themselves when a new angle is steady.
 ///
 /// A recording stops by itself before it outgrows [maxBytes], the server's upload limit.
 class CapturePage extends StatefulWidget {
-  const CapturePage({super.key, this.maxBytes});
+  const CapturePage({super.key, this.maxBytes = defaultMaxUploadBytes});
   final int? maxBytes;
   @override
   State<CapturePage> createState() => _CaptureState();
@@ -68,6 +86,7 @@ class _CaptureState extends State<CapturePage>
   CameraController? camera;
   ResolutionPreset resolution = ResolutionPreset.veryHigh;
   bool busy = false, video = true, auto = true, aeAfLocked = false;
+  bool confirmingLeave = false;
 
   /// Whether to ask for [captureFps]; dropped when the device refuses it.
   bool fastFrames = true;
@@ -100,7 +119,9 @@ class _CaptureState extends State<CapturePage>
   int? get limit => widget.maxBytes == null
       ? null
       : recordingLimit(widget.maxBytes!, resolution);
-  int get seconds => DateTime.now().difference(recordingSince!).inSeconds;
+  int get seconds => recordingSince == null
+      ? 0
+      : math.max(0, DateTime.now().difference(recordingSince!).inSeconds);
   bool get steady => scan.steady && shift < 7;
 
   @override
@@ -202,7 +223,10 @@ class _CaptureState extends State<CapturePage>
         lens,
         resolution,
         enableAudio: false,
-        fps: fastFrames ? captureFps : null,
+        fps: requestedCaptureFps(
+          fastFrames: fastFrames,
+          android: Platform.isAndroid,
+        ),
         videoBitrate: captureBitrate(resolution),
         imageFormatGroup: Platform.isIOS
             ? ImageFormatGroup.bgra8888
@@ -388,8 +412,10 @@ class _CaptureState extends State<CapturePage>
     setState(() => busy = true);
     try {
       if (c.value.isRecordingVideo) {
-        final clip = await c.stopVideoRecording();
         clock?.cancel();
+        clock = null;
+        final clip = await c.stopVideoRecording();
+        recordingSince = null;
         await _setCameraLock(c, false);
         if (mounted) Navigator.pop(context, [File(clip.path)]);
         return;
@@ -399,9 +425,11 @@ class _CaptureState extends State<CapturePage>
         onAvailable: c.supportsImageStreaming() ? analyze : null,
       );
       recordingSince = DateTime.now();
+      clock?.cancel();
       clock = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
         final end = limit;
-        if (end != null && seconds >= end && !busy) {
+        if (end != null && seconds >= end && !busy && !confirmingLeave) {
           shoot();
         } else {
           setState(() {});
@@ -412,11 +440,19 @@ class _CaptureState extends State<CapturePage>
       if (frame != null) keyframe(frame!);
       await _setCameraLock(c, true);
     } catch (_) {
-      // Nothing was recorded. A device that cannot record at the requested
-      // frame rate gets its default rate on the next attempt.
-      if (!c.value.isRecordingVideo && fastFrames) {
-        fastFrames = false;
-        unawaited(open());
+      // Nothing was recorded. A device that cannot record at 60 fps falls back
+      // to 30 fps on Android (or device default elsewhere) for the next try.
+      if (!mounted || camera != c) return;
+      if (!c.value.isRecordingVideo) {
+        clock?.cancel();
+        clock = null;
+        recordingSince = null;
+        if (fastFrames) {
+          fastFrames = false;
+          unawaited(open());
+        } else if (c.supportsImageStreaming() && !c.value.isStreamingImages) {
+          unawaited(c.startImageStream(analyze).catchError((_) {}));
+        }
       }
     } finally {
       if (mounted) setState(() => busy = false);
@@ -425,24 +461,40 @@ class _CaptureState extends State<CapturePage>
 
   Future<void> leave() async {
     final c = camera;
-    final discard = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(recording ? '放弃这段录像？' : '放弃 ${photos.length} 张照片？'),
-        content: const Text('离开后需要重新拍摄。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('继续拍摄'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('放弃'),
-          ),
-        ],
-      ),
-    );
-    if (discard != true || !mounted) return;
+    confirmingLeave = true;
+    bool? discard;
+    try {
+      discard = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(recording ? '放弃这段录像？' : '放弃 ${photos.length} 张照片？'),
+          content: const Text('离开后需要重新拍摄。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('继续拍摄'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('放弃'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      confirmingLeave = false;
+    }
+    if (!mounted) return;
+    if (discard != true) {
+      final end = limit;
+      if (recording && end != null && seconds >= end && !busy) {
+        unawaited(shoot());
+      }
+      return;
+    }
+    clock?.cancel();
+    clock = null;
+    recordingSince = null;
     if (recording) await c!.stopVideoRecording().catchError((_) => XFile(''));
     if (c != null) await _setCameraLock(c, false);
     if (mounted) Navigator.pop(context);
@@ -473,12 +525,11 @@ class _CaptureState extends State<CapturePage>
       return (_Tone.poor, Icons.link_off_rounded, '配准中断，退回上一张附近，停稳后接上');
     }
     final end = limit;
-    if (recording && end != null && end - seconds <= 15) {
-      return (
-        _Tone.fair,
-        Icons.timer_outlined,
-        '还剩 ${end - seconds} 秒，到时自动结束录像',
-      );
+    final countdown = recording && end != null
+        ? recordingCountdownNotice(seconds, end)
+        : null;
+    if (countdown != null) {
+      return (_Tone.fair, Icons.timer_outlined, countdown);
     }
     if (!steady) return (_Tone.fair, Icons.speed_rounded, '移动太快，放慢一些');
     if (quality < .35) {
@@ -489,14 +540,15 @@ class _CaptureState extends State<CapturePage>
     }
     if (missing == null) {
       if (scan.coverage(ScanTracker.steep) < advisedCoverage) {
-        return (_Tone.good, Icons.north_rounded, '已达到重建标准，再举高向下俯拍一圈，顶部会更完整');
+        return (_Tone.good, Icons.north_rounded, '已达到重建标准，再举高向下俯拍半圈以上，顶部会更完整');
       }
       if (scan.coverage(ScanTracker.low) < advisedCoverage) {
-        return (_Tone.good, Icons.south_rounded, '已达到重建标准，再蹲低向上仰拍一圈，底部会更完整');
+        return (_Tone.good, Icons.south_rounded, '已达到重建标准，再蹲低向上仰拍半圈以上，底部会更完整');
       }
       return (_Tone.good, Icons.check_circle_rounded, '已达到重建标准');
     }
-    if (missing == Shortfall.high && scan.band == ScanTracker.eyeLevel) {
+    if (missing == Shortfall.high &&
+        (scan.band == ScanTracker.eyeLevel || scan.band == ScanTracker.low)) {
       return (_Tone.good, Icons.north_rounded, '平视一圈已完成，举高手机向下俯拍，再绕半圈以上');
     }
     final gap = scan.nearestGap();
@@ -639,6 +691,7 @@ class _CaptureState extends State<CapturePage>
                                         resolution = nextCaptureResolution(
                                           resolution,
                                         );
+                                        fastFrames = true;
                                         open();
                                       },
                                 icon: const Icon(Icons.hd_outlined),
@@ -972,8 +1025,8 @@ class _TexturePainter extends CustomPainter {
       old.points != points || old.color != color || old.frame != frame;
 }
 
-/// The capture dial, a top-down map of the orbit: the outer ring is the
-/// eye-level circle, the inner one the high circle. Each tick lights up and
+/// The capture dial, a top-down map of the four orbits: low on the outside,
+/// then eye level, high, and steep on the inside. Each tick lights up and
 /// grows once that angle has a usable view; the dot is where the phone is now.
 class CoverageDial extends CustomPainter {
   CoverageDial({

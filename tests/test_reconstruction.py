@@ -197,10 +197,17 @@ def test_diverse_preserves_fine_detail_over_a_small_brightness_change(tmp_path):
     assert descriptor.shape == (72, 96)
 
 
-def test_video_extraction_with_unknown_source_rate(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "probe",
+    [
+        b'{"format":{"duration":"40.0"},"streams":[{"avg_frame_rate":"0/0"}]}',
+        b'{"format":{"duration":"40.0"},"streams":[{"avg_frame_rate":"N/A"}]}',
+        b'{"format":{"duration":"40.0"},"streams":[{}]}',
+    ],
+)
+def test_video_extraction_with_unknown_source_rate(tmp_path, monkeypatch, probe):
     from worker import pipeline
 
-    probe = b'{"format":{"duration":"40.0"},"streams":[{"avg_frame_rate":"0/0"}]}'
     monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: probe)
     calls = []
     monkeypatch.setattr(pipeline, "run", lambda *args, **kwargs: calls.append(args))

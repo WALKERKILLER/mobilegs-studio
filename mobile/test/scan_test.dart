@@ -213,7 +213,7 @@ void main() {
   test(
     'a recording at the default preset fits the upload limit for minutes',
     () {
-      const maxBytes = 512 * 1024 * 1024;
+      const maxBytes = defaultMaxUploadBytes;
       final seconds = recordingLimit(maxBytes, ResolutionPreset.veryHigh);
       expect(seconds, greaterThanOrEqualTo(180));
       expect(
@@ -226,4 +226,27 @@ void main() {
       );
     },
   );
+
+  test(
+    'Android FPS fallback passes an explicit 30 fps to override CameraX state',
+    () {
+      expect(
+        requestedCaptureFps(fastFrames: true, android: true),
+        captureFps,
+      );
+      expect(
+        requestedCaptureFps(fastFrames: false, android: true),
+        fallbackCaptureFps,
+      );
+      expect(requestedCaptureFps(fastFrames: false, android: false), isNull);
+    },
+  );
+
+  test('recording countdown never shows zero or negative seconds', () {
+    expect(recordingCountdownNotice(10, 30), isNull);
+    expect(recordingCountdownNotice(15, 30), '还剩 15 秒，到时自动结束录像');
+    expect(recordingCountdownNotice(29, 30), '还剩 1 秒，到时自动结束录像');
+    expect(recordingCountdownNotice(30, 30), '正在结束录像');
+    expect(recordingCountdownNotice(32, 30), '正在结束录像');
+  });
 }

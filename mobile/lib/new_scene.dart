@@ -62,8 +62,10 @@ class _NewSceneState extends State<NewScene> {
             await Navigator.push<List<File>>(
               context,
               MaterialPageRoute(
-                builder: (_) =>
-                    CapturePage(maxBytes: limits?['max_bytes'] as int?),
+                builder: (_) => CapturePage(
+                  maxBytes:
+                      (limits?['max_bytes'] as int?) ?? defaultMaxUploadBytes,
+                ),
               ),
             ) ??
             [];
