@@ -46,7 +46,7 @@
 
 由手机应用、轻量控制服务和任意数量的 GPU Worker 组成，把绕物体走一圈变成 3D Gaussian Splatting 场景。手机不参与训练，只负责拍摄、跟踪任务，并把结果留在本地离线查看。
 
-- **引导拍摄**：应用内相机读取手机姿态，并在帧间跟踪纹理。表盘把平视和俯视两圈各分成 24 个方向，某个角度拍到清晰、稳定的画面后对应刻度点亮；照片模式下，走到新角度会自动拍摄。达到 20 个视角、平视一圈覆盖 80%、没有超过 30° 的空缺，即满足重建标准。也可以录制视频或从相册导入。
+- **引导拍摄**：应用内相机默认以 1080p、60 fps 慢速录像，读取手机姿态，并在帧间跟踪纹理。表盘分低位、平视、高位、陡俯四圈，某个角度拍到清晰、稳定的画面后对应刻度点亮。达到 20 个视角、平视一圈覆盖 80% 且没有超过 30° 的空缺、高位覆盖一半，即满足重建标准，之后提示补陡俯和低位。照片模式下走到新角度会自动拍摄，也可以从相册导入视频或照片。
 - **实时重建**：Worker 运行 COLMAP 和 Brush 时，手机依次展示入选帧、带缩略图归位的相机、稀疏点云，以及逐步清晰的训练快照。
 - **查看与测量**：场景在离线 PlayCanvas 查看器中打开，持续卡顿时自动换用减量模型。轻点模型表面即可测量折线长度，用一段已知长度校准尺寸，放置标注，框出空间盒导出盒内或盒外的 Gaussian，或分享带标注的截图。
 - **算力控制台**：登记 GPU Worker、测试连接、暂停调度、停止任务。素材和队列在 API 重启后保留；Worker 重启打断的任务会明确失败，可以重试。
@@ -120,7 +120,7 @@ docs/          架构、开发、研究、规格与决策
 
 * [COLMAP](https://colmap.github.io/) 求解相机位姿，[Brush](https://github.com/ArthurBrussee/brush) 与 [Nerfstudio Splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html) 负责训练
 * [PlayCanvas SuperSplat 查看器与 SplatTransform](https://github.com/playcanvas/splat-transform) 提供离线查看器和资产转换
-* [Apple Object Capture](https://developer.apple.com/documentation/realitykit/realitykit-object-capture/)、[RealityScan](https://www.realityscan.com/) 以及 Zhang 等人的 [An Object-Centered Data Acquisition Method for 3D Gaussian Splatting using Mobile Phones](https://arxiv.org/abs/2604.19216)，为引导拍摄提供了参照
+* [Apple Object Capture](https://developer.apple.com/documentation/realitykit/realitykit-object-capture/)、[RealityScan](https://www.realityscan.com/) 以及 Zhang 等人的 [An Object-Centered Data Acquisition Method for 3D Gaussian Splatting using Mobile Phones](https://arxiv.org/abs/2604.19216)，为引导拍摄提供了参照；[KIRI Engine 拍摄指南](https://www.kiriengine.app/blog/how-to-capture-3d-gaussian-splats-kiri-engine)为低位、平视、俯视三个高度的慢速录像提供了参照
 * Pierre Moulon 拍摄的 [Sceaux Castle](https://github.com/openMVG/ImageDataset_SceauxCastle)，即截图中的公开素材
 * [shadcn/ui](https://ui.shadcn.com/)、[m3-Markdown-Badges](https://github.com/ziadOUA/m3-Markdown-Badges) 与 [RepoSeed](https://github.com/EricSanchezok/repo-seed)
 

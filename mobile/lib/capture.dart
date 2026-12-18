@@ -31,11 +31,32 @@ String captureResolutionLabel(ResolutionPreset preset) => switch (preset) {
   _ => '标清',
 };
 
+/// Frame rate asked of the camera. A frame cannot expose for longer than its
+/// frame period, so 60 fps keeps exposures within 1/60 s where indoor auto
+/// exposure at 30 fps often runs to 1/30 s. The plugin cannot set the shutter
+/// itself, and CameraX picks the nearest rate the device supports.
+const captureFps = 60;
+
+/// Video bit rate for each preset, in bits per second.
+int captureBitrate(ResolutionPreset preset) => switch (preset) {
+  ResolutionPreset.ultraHigh => 40000000,
+  ResolutionPreset.veryHigh => 20000000,
+  _ => 10000000,
+};
+
+/// Longest recording, in whole seconds, that fits [maxBytes] at [preset]'s
+/// bit rate, keeping a tenth for the container and encoder overshoot.
+int recordingLimit(int maxBytes, ResolutionPreset preset) =>
+    (maxBytes * 8 * .9 / captureBitrate(preset)).floor();
+
 /// A camera that coaches a reconstruction-grade capture: a dial fills as the
 /// phone circles the subject, tracked texture shows how well each view
 /// overlaps the last one, and photos take themselves when a new angle is steady.
+///
+/// A recording stops by itself before it outgrows [maxBytes], the server's upload limit.
 class CapturePage extends StatefulWidget {
-  const CapturePage({super.key});
+  const CapturePage({super.key, this.maxBytes});
+  final int? maxBytes;
   @override
   State<CapturePage> createState() => _CaptureState();
 }
@@ -46,7 +67,10 @@ class _CaptureState extends State<CapturePage>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   CameraController? camera;
   ResolutionPreset resolution = ResolutionPreset.veryHigh;
-  bool busy = false, video = false, auto = true, aeAfLocked = false;
+  bool busy = false, video = true, auto = true, aeAfLocked = false;
+
+  /// Whether to ask for [captureFps]; dropped when the device refuses it.
+  bool fastFrames = true;
   String? failure;
   int generation = 0;
   DateTime? recordingSince;
@@ -73,6 +97,10 @@ class _CaptureState extends State<CapturePage>
   bool get started => video ? recording : photos.isNotEmpty;
   int get views => video ? marks : photos.length;
   Shortfall? get missing => shortfall(scan, views);
+  int? get limit => widget.maxBytes == null
+      ? null
+      : recordingLimit(widget.maxBytes!, resolution);
+  int get seconds => DateTime.now().difference(recordingSince!).inSeconds;
   bool get steady => scan.steady && shift < 7;
 
   @override
@@ -103,6 +131,7 @@ class _CaptureState extends State<CapturePage>
     final v = event as Float64List;
     final dt = sensorTime == null ? 0.0 : (v[6] - sensorTime!).clamp(0.0, .2);
     sensorTime = v[6];
+    scan.turnLimit = video ? videoTurnLimit : photoTurnLimit;
     scan.orient(v[0], v[1], v[2], v[3], v[4], v[5], dt);
   }
 
@@ -123,9 +152,7 @@ class _CaptureState extends State<CapturePage>
   Future<void> _setCameraLock(CameraController c, bool locked) async {
     var ok = false;
     try {
-      await c.setExposureMode(
-        locked ? ExposureMode.locked : ExposureMode.auto,
-      );
+      await c.setExposureMode(locked ? ExposureMode.locked : ExposureMode.auto);
       ok = true;
     } catch (_) {}
     try {
@@ -175,6 +202,8 @@ class _CaptureState extends State<CapturePage>
         lens,
         resolution,
         enableAudio: false,
+        fps: fastFrames ? captureFps : null,
+        videoBitrate: captureBitrate(resolution),
         imageFormatGroup: Platform.isIOS
             ? ImageFormatGroup.bgra8888
             : ImageFormatGroup.yuv420,
@@ -190,6 +219,11 @@ class _CaptureState extends State<CapturePage>
       if (mounted) setState(() {});
     } catch (_) {
       await c?.dispose();
+      if (mounted && generation == version && fastFrames) {
+        fastFrames = false;
+        await open();
+        return;
+      }
       if (mounted &&
           generation == version &&
           resolution != ResolutionPreset.high) {
@@ -365,16 +399,25 @@ class _CaptureState extends State<CapturePage>
         onAvailable: c.supportsImageStreaming() ? analyze : null,
       );
       recordingSince = DateTime.now();
-      clock = Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => setState(() {}),
-      );
+      clock = Timer.periodic(const Duration(seconds: 1), (_) {
+        final end = limit;
+        if (end != null && seconds >= end && !busy) {
+          shoot();
+        } else {
+          setState(() {});
+        }
+      });
       scan.restart();
       marks = 1;
       if (frame != null) keyframe(frame!);
       await _setCameraLock(c, true);
     } catch (_) {
-      // The shutter stays available; nothing was recorded.
+      // Nothing was recorded. A device that cannot record at the requested
+      // frame rate gets its default rate on the next attempt.
+      if (!c.value.isRecordingVideo && fastFrames) {
+        fastFrames = false;
+        unawaited(open());
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -406,8 +449,12 @@ class _CaptureState extends State<CapturePage>
   }
 
   String elapsed() {
-    final s = DateTime.now().difference(recordingSince!).inSeconds;
-    return '${(s ~/ 60).toString().padLeft(2, '0')}:${(s % 60).toString().padLeft(2, '0')}';
+    String clockText(int s) =>
+        '${(s ~/ 60).toString().padLeft(2, '0')}:${(s % 60).toString().padLeft(2, '0')}';
+    final end = limit;
+    return end == null
+        ? clockText(seconds)
+        : '${clockText(seconds)} / ${clockText(end)}';
   }
 
   /// The one thing to do next, most urgent first.
@@ -419,23 +466,35 @@ class _CaptureState extends State<CapturePage>
       return (
         _Tone.fair,
         Icons.center_focus_strong_outlined,
-        video ? '对准物体，开始录制后绕它走一圈' : '对准物体，拍下第一张',
+        video ? '对准物体，开始录制后平视慢慢绕它一圈' : '对准物体，拍下第一张',
       );
     }
     if (lost) {
       return (_Tone.poor, Icons.link_off_rounded, '配准中断，退回上一张附近，停稳后接上');
+    }
+    final end = limit;
+    if (recording && end != null && end - seconds <= 15) {
+      return (
+        _Tone.fair,
+        Icons.timer_outlined,
+        '还剩 ${end - seconds} 秒，到时自动结束录像',
+      );
     }
     if (!steady) return (_Tone.fair, Icons.speed_rounded, '移动太快，放慢一些');
     if (quality < .35) {
       return (_Tone.fair, Icons.blur_on_rounded, '画面模糊或缺少纹理，靠近一点');
     }
     if (scan.oriented && scan.band == null) {
-      return (_Tone.fair, Icons.north_rounded, '举高一点，平视或略微俯拍');
+      return (_Tone.fair, Icons.swap_vert_rounded, '仰得太高了，把手机放平一些');
     }
     if (missing == null) {
-      return scan.roof < roofCoverage
-          ? (_Tone.good, Icons.north_rounded, '已达到重建标准，再举高俯拍并从正上方补几张，顶部会更完整')
-          : (_Tone.good, Icons.check_circle_rounded, '已达到重建标准');
+      if (scan.coverage(ScanTracker.steep) < advisedCoverage) {
+        return (_Tone.good, Icons.north_rounded, '已达到重建标准，再举高向下俯拍一圈，顶部会更完整');
+      }
+      if (scan.coverage(ScanTracker.low) < advisedCoverage) {
+        return (_Tone.good, Icons.south_rounded, '已达到重建标准，再蹲低向上仰拍一圈，底部会更完整');
+      }
+      return (_Tone.good, Icons.check_circle_rounded, '已达到重建标准');
     }
     if (missing == Shortfall.high && scan.band == ScanTracker.eyeLevel) {
       return (_Tone.good, Icons.north_rounded, '平视一圈已完成，举高手机向下俯拍，再绕半圈以上');
@@ -449,7 +508,7 @@ class _CaptureState extends State<CapturePage>
     return (
       _Tone.good,
       Icons.motion_photos_on_outlined,
-      video || auto ? '保持速度绕行，新的角度会自动记下' : '保持速度绕行，每走几步拍一张',
+      video ? '慢慢绕行，新的角度会自动记下' : (auto ? '保持速度绕行，新的角度会自动记下' : '保持速度绕行，每走几步拍一张'),
     );
   }
 
@@ -470,7 +529,7 @@ class _CaptureState extends State<CapturePage>
     Color judge(_Tone t) => started ? shade(t) : scheme.onSurface;
     _Tone grade(double v, double fair, double good) =>
         v >= good ? _Tone.good : (v >= fair ? _Tone.fair : _Tone.poor);
-    final orbit = scan.coverage(0);
+    final orbit = scan.coverage(ScanTracker.eyeLevel);
     final precision = quality * (steady ? 1 : .7);
     final ready = started && missing == null;
     final points = started ? [for (final p in tracked) ?p] : texture;
@@ -947,11 +1006,13 @@ class CoverageDial extends CustomPainter {
     final t = now.value;
     final center = size.center(Offset.zero);
     final r = size.shortestSide / 2;
-    // A dome seen from above: eye level outside, the top in the middle.
+    // The orbits seen from above, lowest outside. The required eye-level and
+    // high orbits use the primary colour, the advised low and steep ones the tertiary.
     final rings = [
-      (r * .9, 1.0, scheme.primary),
-      (r * .7, .8, scheme.primary),
-      (r * .5, .64, scheme.tertiary),
+      (r * .9, 1.0, scheme.tertiary),
+      (r * .74, 1.0, scheme.primary),
+      (r * .58, .8, scheme.primary),
+      (r * .42, .64, scheme.tertiary),
     ];
     final idle = Paint()
       ..color = scheme.onSurface.withValues(alpha: .3)
@@ -966,7 +1027,8 @@ class CoverageDial extends CustomPainter {
       ..color = Colors.black.withValues(alpha: .22);
     for (final (band, (radius, weight, color)) in rings.indexed) {
       final row = scan.cells[band];
-      final count = ticks * row.length ~/ ScanTracker.bands[0].$3;
+      final count =
+          ticks * row.length ~/ ScanTracker.bands[ScanTracker.eyeLevel].$3;
       for (var i = 0; i < count; i++) {
         final heading = (i + .5) / count * 2 * math.pi;
         final sector = (i * row.length) ~/ count;
@@ -979,7 +1041,8 @@ class CoverageDial extends CustomPainter {
               : 0;
         } else {
           // Without attitude sensors the dial just counts views.
-          final lit = band == 0 && i < views * count / minViews;
+          final lit =
+              band == ScanTracker.eyeLevel && i < views * count / minViews;
           q = lit ? 1 : 0;
           grow = q;
         }
@@ -1010,29 +1073,6 @@ class CoverageDial extends CustomPainter {
       }
     }
 
-    final top = scan.cells[ScanTracker.top][0];
-    final cap = r * .18;
-    // Until the top is covered the cap stays an outline, so its underlay is a ring too.
-    canvas.drawCircle(
-      center,
-      top > 0 ? cap + 2 : cap,
-      Paint()
-        ..style = top > 0 ? PaintingStyle.fill : PaintingStyle.stroke
-        ..strokeWidth = 4
-        ..color = shadow.color,
-    );
-    canvas.drawCircle(
-      center,
-      cap,
-      top > 0
-          ? (Paint()
-              ..color = scheme.tertiary.withValues(alpha: .55 + .45 * top))
-          : (Paint()
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 2
-              ..color = idle.color),
-    );
-
     if (done > 0) {
       final radius = r * .9 + 18;
       canvas.drawArc(
@@ -1050,8 +1090,14 @@ class CoverageDial extends CustomPainter {
 
     if (!scan.oriented || !started) return;
     final band = scan.band;
-    // The marker slides inward as the phone rises, from the outer ring to the top.
-    const stops = [(2.5, .9), (35.0, .7), (62.5, .5), (90.0, 0.0)];
+    // The marker slides inward as the phone rises, from the low ring to the steep one.
+    const stops = [
+      (-30.0, .9),
+      (2.5, .74),
+      (35.0, .58),
+      (70.0, .42),
+      (90.0, .3),
+    ];
     var reach = .9 + 7 / r;
     for (var i = 1; i < stops.length; i++) {
       final (e0, r0) = stops[i - 1];

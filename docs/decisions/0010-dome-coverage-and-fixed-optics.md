@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [0013](0013-kiri-style-video-capture.md)
 
 Class: feature
 

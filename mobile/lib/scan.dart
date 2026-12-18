@@ -176,14 +176,18 @@ typedef Band = (double low, double high, int cells);
 /// Where the camera has looked from, on the dome of viewpoints over the
 /// subject, from the phone's gravity-aligned attitude.
 class ScanTracker {
-  /// Eye level, high, steep and straight down onto the top.
+  /// Low, eye level, high and steep: KIRI's low, level and overhead orbits,
+  /// with a steep one so the top of the subject is seen as well.
   static const bands = <Band>[
+    (-45.0, -15.0, 18),
     (-15.0, 20.0, 24),
     (20.0, 50.0, 18),
-    (50.0, 75.0, 10),
-    (75.0, 90.01, 1),
+    (50.0, 90.01, 10),
   ];
-  static const eyeLevel = 0, high = 1, steep = 2, top = 3;
+  static const low = 0, eyeLevel = 1, high = 2, steep = 3;
+
+  /// Fastest smoothed rotation, in rad/s, that still counts as steady.
+  double turnLimit = photoTurnLimit;
 
   final cells = [for (final b in bands) Float32List(b.$3)];
 
@@ -222,7 +226,7 @@ class ScanTracker {
     final k = (dt * 8).clamp(0.0, 1.0);
     spin += (rate - spin) * k;
     shake += (accel - shake) * k;
-    steadyFor = spin < .6 && shake < 1.2 ? steadyFor + dt : 0;
+    steadyFor = spin < turnLimit && shake < 1.2 ? steadyFor + dt : 0;
     oriented = true;
   }
 
@@ -237,7 +241,7 @@ class ScanTracker {
 
   bool get steady => !oriented || steadyFor >= .25;
 
-  /// The orbit the phone is on now, or null below the subject.
+  /// The orbit the phone is on now, or null when it looks up more steeply than the low orbit.
   int? get band {
     for (final (i, (low, high, _)) in bands.indexed) {
       if (elevation >= low && elevation < high) return i;
@@ -270,7 +274,7 @@ class ScanTracker {
       math.sin(math.min(b.$2, 90) * math.pi / 180) -
       math.sin(b.$1 * math.pi / 180);
 
-  /// Covered share of the viewing dome above eye level, weighted by area.
+  /// Covered share of the viewing dome the four orbits span, weighted by area.
   double get total {
     final all = bands.map(_area).reduce((a, b) => a + b);
     var sum = 0.0;
@@ -278,12 +282,6 @@ class ScanTracker {
       sum += coverage(i) * _area(b);
     }
     return sum / all;
-  }
-
-  /// Covered share of the steep orbit and the top, weighted by area.
-  double get roof {
-    final a = _area(bands[steep]), b = _area(bands[top]);
-    return (coverage(steep) * a + coverage(top) * b) / (a + b);
   }
 
   /// Longest run of empty cells on an orbit, in cells.
@@ -302,7 +300,7 @@ class ScanTracker {
   /// keep walking to the right around the subject.
   int? nearestGap() {
     final b = band;
-    if (b == null || b == top) return null;
+    if (b == null) return null;
     final row = cells[b], at = cellOf(b);
     for (var d = 0; d <= row.length ~/ 2; d++) {
       if (row[(at + d) % row.length] == 0) return d;
@@ -317,12 +315,19 @@ enum Shortfall { views, orbit, gap, high }
 
 /// Minimums for a capture that usually registers: a near-complete eye-level
 /// orbit without a wide hole, half an orbit from above, and enough distinct
-/// sharp views. The roof is advised, not required: tall subjects hide it.
+/// sharp views. The steep and low orbits are advised, not required: tall
+/// subjects hide their top and subjects on a table or the floor their underside.
 const minViews = 20,
     maxGapSectors = 2,
     eyeLevelCoverage = .8,
     highCoverage = .5,
-    roofCoverage = .5;
+    advisedCoverage = .5;
+
+/// Steady limits for the smoothed rotation rate, in rad/s. A video keeps every
+/// frame, so it asks for about 20°/s instead of 34°/s: slower than feels
+/// natural, as KIRI advises, to keep motion blur out of the frames. Neither
+/// value has been measured on a phone yet.
+const photoTurnLimit = .6, videoTurnLimit = .35;
 
 Shortfall? shortfall(ScanTracker scan, int views) {
   if (views < minViews) return Shortfall.views;

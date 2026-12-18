@@ -100,7 +100,7 @@ void main() {
     scan.orient(x, y, z, w, 0, 0, .1);
     expect(scan.heading, closeTo(0, 1e-6));
     expect(scan.elevation, closeTo(0, 1e-6));
-    expect(scan.band, 0);
+    expect(scan.band, ScanTracker.eyeLevel);
     expect(shortfall(scan, 30), Shortfall.orbit);
     void circle(double pitch, int cells, {int? until}) {
       for (var step = 0; step < (until ?? cells); step++) {
@@ -111,36 +111,60 @@ void main() {
       }
     }
 
-    circle(0, ScanTracker.bands[0].$3);
-    expect(scan.coverage(0), 1);
-    expect(scan.gap(0), 0);
+    circle(0, ScanTracker.bands[ScanTracker.eyeLevel].$3);
+    expect(scan.coverage(ScanTracker.eyeLevel), 1);
+    expect(scan.gap(ScanTracker.eyeLevel), 0);
     // A full eye-level orbit is not enough: the subject is unseen from above.
     expect(shortfall(scan, 30), Shortfall.high);
     expect(shortfall(scan, 12), Shortfall.views);
 
-    circle(math.pi / 4, ScanTracker.bands[1].$3, until: 9);
+    circle(math.pi / 4, ScanTracker.bands[ScanTracker.high].$3, until: 9);
     expect(scan.elevation, closeTo(45, 1e-6));
     expect(scan.band, ScanTracker.high);
+    // The steep and low orbits are advised, so the capture is ready without them.
     expect(shortfall(scan, 30), isNull);
-    expect(scan.roof, 0);
+    expect(scan.coverage(ScanTracker.steep), 0);
+    expect(scan.coverage(ScanTracker.low), 0);
     expect(scan.total, lessThan(1));
   });
 
-  test('counts views from steeply above and straight down', () {
+  test('counts views from below, steeply above and straight down', () {
     final scan = ScanTracker();
     var (x, y, z, w) = attitude(0, 0);
     scan.orient(x, y, z, w, 0, 0, .1);
+    // Looking up at the subject from a crouch.
+    (x, y, z, w) = attitude(1, -30 * math.pi / 180);
+    scan.orient(x, y, z, w, 0, 0, .1);
+    expect(scan.elevation, closeTo(-30, 1e-6));
+    expect(scan.band, ScanTracker.low);
+    expect(scan.mark(1, 0), isTrue);
     (x, y, z, w) = attitude(2, 70 * math.pi / 180);
     scan.orient(x, y, z, w, 0, 0, .1);
     expect(scan.band, ScanTracker.steep);
-    expect(scan.mark(1, 0), isTrue);
+    expect(scan.mark(1, 1), isTrue);
+    // Straight down onto the top still counts on the steep orbit.
     (x, y, z, w) = attitude(3, 88 * math.pi / 180);
     scan.orient(x, y, z, w, 0, 0, .1);
-    expect(scan.band, ScanTracker.top);
-    expect(scan.nearestGap(), isNull);
-    expect(scan.mark(1, 1), isTrue);
-    expect(scan.coverage(ScanTracker.top), 1);
-    expect(scan.roof, greaterThan(.2));
+    expect(scan.band, ScanTracker.steep);
+    expect(scan.nearestGap(), isNotNull);
+    // Looking up more steeply than the low orbit is off the guide.
+    (x, y, z, w) = attitude(4, -60 * math.pi / 180);
+    scan.orient(x, y, z, w, 0, 0, .1);
+    expect(scan.band, isNull);
+    expect(scan.mark(1, 2), isFalse);
+  });
+
+  test('a video asks for a slower turn than photos', () {
+    final scan = ScanTracker();
+    final (x, y, z, w) = attitude(0, 0);
+    // About 26 degrees per second: steady for photos, too fast for a video.
+    for (var i = 0; i < 10; i++) {
+      scan.orient(x, y, z, w, .45, .1, .1);
+    }
+    expect(scan.steady, isTrue);
+    scan.turnLimit = videoTurnLimit;
+    scan.orient(x, y, z, w, .45, .1, .1);
+    expect(scan.steady, isFalse);
   });
 
   test('points to the nearest hole', () {
@@ -149,13 +173,16 @@ void main() {
     scan.orient(x0, y0, z0, w0, 0, 0, 1);
     for (var step = 0; step < 10; step++) {
       final (x, y, z, w) = attitude(
-        (step + .5) * 2 * math.pi / ScanTracker.bands[0].$3,
+        (step + .5) * 2 * math.pi / ScanTracker.bands[ScanTracker.eyeLevel].$3,
         0,
       );
       scan.orient(x, y, z, w, 0, 0, 1);
       scan.mark(.8, 0);
     }
-    expect(scan.gap(0), ScanTracker.bands[0].$3 - 10);
+    expect(
+      scan.gap(ScanTracker.eyeLevel),
+      ScanTracker.bands[ScanTracker.eyeLevel].$3 - 10,
+    );
     expect(scan.nearestGap(), 1);
   });
 
@@ -182,4 +209,21 @@ void main() {
     expect(captureResolutionLabel(ResolutionPreset.high), '720p');
     expect(captureResolutionLabel(ResolutionPreset.medium), '标清');
   });
+
+  test(
+    'a recording at the default preset fits the upload limit for minutes',
+    () {
+      const maxBytes = 512 * 1024 * 1024;
+      final seconds = recordingLimit(maxBytes, ResolutionPreset.veryHigh);
+      expect(seconds, greaterThanOrEqualTo(180));
+      expect(
+        seconds * captureBitrate(ResolutionPreset.veryHigh) / 8,
+        lessThan(maxBytes),
+      );
+      expect(
+        recordingLimit(maxBytes, ResolutionPreset.ultraHigh),
+        lessThan(seconds),
+      );
+    },
+  );
 }

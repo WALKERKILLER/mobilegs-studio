@@ -46,7 +46,7 @@
 
 A phone app, a small control server and any number of GPU workers that turn a walk around an object into a 3D Gaussian Splatting scene. The phone never trains; it captures, follows the job and keeps the result for offline viewing.
 
-- **Guided capture**: the in-app camera reads the phone's attitude and tracks texture between frames. A dial maps 24 viewing directions on an eye-level orbit and a high orbit, and each tick lights up once that angle has a sharp, steady view. In photo mode new angles take themselves. The capture meets the bar at 20 views, 80% of the eye-level orbit and no gap wider than 30°. You can also record a video or import photos.
+- **Guided capture**: the in-app camera records a slow 1080p, 60 fps video by default, reads the phone's attitude and tracks texture between frames. A dial maps viewing directions on four orbits: low, eye level, high and steep. Each tick lights up once that angle has a sharp, steady view. The capture meets the bar at 20 views, 80% of the eye-level orbit with no gap wider than 30°, and half of the high orbit; the app then suggests the steep and low orbits. Photo mode takes new angles by itself, and you can also import a video or photos.
 - **Live reconstruction**: while the worker runs COLMAP and Brush, the phone shows the selected frames, the solved cameras settling into place with their own thumbnails, the sparse cloud, and training snapshots as they sharpen.
 - **Viewer tools**: scenes open in an offline PlayCanvas viewer that drops to a lighter asset when frames stutter. Tap the surface to measure a path, calibrate it with one known length, pin notes, box a region to export the Gaussians inside or outside it, or share a snapshot with the overlay.
 - **Compute console**: register GPU workers, test their connection, pause scheduling and stop jobs. Uploads and the queue survive an API restart; a run cut off by a worker restart fails cleanly and can be retried.
@@ -120,7 +120,7 @@ docs/          Architecture, development, research, specs and decisions
 
 * [COLMAP](https://colmap.github.io/) for camera poses, [Brush](https://github.com/ArthurBrussee/brush) and [Nerfstudio Splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html) for training
 * [PlayCanvas SuperSplat viewer and SplatTransform](https://github.com/playcanvas/splat-transform) for the offline viewer and asset conversion
-* [Apple Object Capture](https://developer.apple.com/documentation/realitykit/realitykit-object-capture/), [RealityScan](https://www.realityscan.com/) and Zhang et al., [An Object-Centered Data Acquisition Method for 3D Gaussian Splatting using Mobile Phones](https://arxiv.org/abs/2604.19216), which shaped the guided capture
+* [Apple Object Capture](https://developer.apple.com/documentation/realitykit/realitykit-object-capture/), [RealityScan](https://www.realityscan.com/) and Zhang et al., [An Object-Centered Data Acquisition Method for 3D Gaussian Splatting using Mobile Phones](https://arxiv.org/abs/2604.19216), which shaped the guided capture, and [KIRI Engine's capture guide](https://www.kiriengine.app/blog/how-to-capture-3d-gaussian-splats-kiri-engine), which shaped its slow video over low, level and overhead orbits
 * [Sceaux Castle](https://github.com/openMVG/ImageDataset_SceauxCastle) by Pierre Moulon, the public capture in the screenshots
 * [shadcn/ui](https://ui.shadcn.com/), [m3-Markdown-Badges](https://github.com/ziadOUA/m3-Markdown-Badges) and [RepoSeed](https://github.com/EricSanchezok/repo-seed)
 
