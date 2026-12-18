@@ -2,7 +2,7 @@
 
 ## 准备依赖
 
-使用 Python 3.12、Node 24 或更高版本、Flutter 3.50.1 与 Android SDK。以下命令从仓库根目录执行。手机和 API 可以在没有训练器的机器上开发。
+使用 Python 3.12、Node 24 或更高版本、OpenSSH 8.4+（若使用 SSH 算力节点托管与隧道）、Flutter 3.50.1 与 Android SDK。以下命令从仓库根目录执行。手机和 API 可以在没有训练器的机器上开发。
 
 ```sh
 python3.12 -m venv .venv
@@ -17,7 +17,7 @@ npm ci --prefix admin
 
 1. 在 Worker 的终端通过运行环境注入 `MGS_WORKER_KEY`。`make worker` 默认在回环端口 9000 监听。`MGS_WORK_DIR` 指向该节点独占的数据目录，`MGS_STEPS` 控制训练步数，默认 5000。步数更高时拍摄轨迹上的视角更清晰，但离开轨迹时漂浮物更多，见 [决策 0008](decisions/0008-pose-and-brush-training-defaults.md)。`MGS_TRAINER=brush` 为默认，`MGS_TRAINER=splatfacto` 选择 CUDA 基线。可选调优环境变量包括 `MGS_MATCHER`（默认 `exhaustive`，可设为 `sequential`）、`MGS_WIDE_SIFT`（默认 `auto`：配准视角不足入选的 95% 时改用宽基线 SIFT 重解一次；`1` 始终使用，`0` 关闭，见 [决策 0011](decisions/0011-wide-baseline-sift-retry.md)）、`MGS_MAX_RESOLUTION`（默认 1200）、`MGS_MAX_SPLATS`（默认 500000）、`MGS_OPAC_LOSS_WEIGHT`、`MGS_REFINE_EVERY`（支持整数或 `auto`）、`MGS_SPLAT_GPU`（打包时 splat-transform 使用的设备，默认 `cpu`；有 WebGPU 的节点填 `splat-transform --list-gpus` 列出的序号。CPU 编码 SOG 的耗时随 Gaussian 数量超线性增长，15 万个约 45 分钟，GPU 约 10 秒）、`MGS_PUP_DIR` 与 `MGS_PUP_PYTHON`（PUP-3DGS 仓库和其 CUDA 环境的 Python。配好后 `/v1/health` 报告 `pruning: true`，手机端在「重建设置」里勾选「剪枝精简」的场景改用 `MGS_PRUNE_STEPS`（默认 15000）步训练，再剪枝并微调 1000 步；`MGS_PUP_PERCENT` 为剪枝比例，默认 0.8，见 [决策 0009](decisions/0009-optional-pup-pruning.md)），以及调试开关 `MGS_KEEP_RUNS=1`（保留已完成任务的运行目录供排查）。
 2. 在 API 终端独立注入 `MGS_ADMIN_KEY` 和 `MGS_CLIENT_KEY`，运行 `make api`（回环端口 8000）。`MGS_API_DIR` 决定数据库、素材和资产位置。每个数据目录运行一个 Uvicorn 进程。可以从凭据管理器提供 `MGS_NODE_KEYS`，值为以完整节点源地址作键的 JSON 对象。凭据不写入仓库。
-3. 在另一终端运行 `make admin`，打开 Vite 输出的本地地址。输入管理员凭据，点「添加节点」，填写名称、Worker 地址及其凭据，保存后点「测试连接」。同机可填 `http://127.0.0.1:9000`。对于异机，使用指向 Worker 服务的 HTTPS 入口，API 进程须能访问该入口。节点记录可在面板修改、暂停和恢复。
+3. 在另一终端运行 `make admin`，打开 Vite 输出的本地地址。输入管理员凭据进入运维中台：可在「算力集群」选择「SSH 算力服务器」填写租用 GPU 机的 SSH 连接信息（支持直接粘贴云平台 `ssh -p ... user@host` 命令解析及多卡 `gpu_index` 拆分），一键自动推送运行包、执行 [scripts/bootstrap-worker.sh](../scripts/bootstrap-worker.sh) 准备 Brush v0.3.0 / COLMAP / FFmpeg / `splat-transform` 环境并建立本地 `ssh -N -L` 加密隧道；也可在「接入向导」复制独立命令手动执行，或在「直连 Worker」登记 `http://127.0.0.1:9000` / HTTPS 地址。中台同时支持直接在 Web 上传素材发起重建、实时查看训练点云/相机快照与选帧拼版、内嵌预览和下载高清/流畅 3D 查看器及重建指标。
 4. 通过 USB 在 Android 调试设备执行 `adb reverse tcp:8000 tcp:8000`，再运行 `(cd mobile && flutter run)`。在手机连接设置填 `http://127.0.0.1:8000` 和客户端凭据。实机通过网络访问时使用自己的 HTTPS API 地址。后台构建产物位于 `admin/dist`，部署时由同源反代把 `/v1` 转到 API。
 
 ## 采集与查看
@@ -30,4 +30,4 @@ Android 模拟器应启用宿主机 GPU，API 31 自带的 SwiftShader 配置在
 
 ## Source attribution
 
-仓库治理层来自 [RepoSeed](https://github.com/EricSanchezok/repo-seed)，版本记在 [manifest](../.repo-seed/manifest.json)。后台 UI 基础组件取自 [shadcn/ui 官方注册表](https://ui.shadcn.com/r/styles/new-york-v4/button.json)，许可证随 [组件源码](../admin/src/components/ui/LICENSE.md) 保留。Worker 的独立 HTML 由锁定版本的 [PlayCanvas SplatTransform](https://github.com/playcanvas/splat-transform) 导出，场景工具在其公开的 Viewer handle 上工作。可选剪枝调用外部检出的 [PUP 3D-GS](https://github.com/j-alex-hanson/gaussian-splatting-pup)，它采用 Inria 非商用许可，代码不进入本仓库。有关贡献和分支晋级，见[开发流程](branches.md)。
+仓库治理层来自 [RepoSeed](https://github.com/EricSanchezok/repo-seed)，版本记在 [manifest](../.repo-seed/manifest.json)。后台 UI 基础组件（`badge`、`button`、`card`、`dialog`、`input`、`switch`、`table`、`tabs`）改编自 [shadcn/ui New York v4 官方注册表](https://ui.shadcn.com/r/styles/new-york-v4/button.json)，许可证随 [组件源码](../admin/src/components/ui/LICENSE.md) 保留；`primitives.tsx`（`Label`、`Separator`、`Progress`）为本仓库自写组件。Worker 的独立 HTML 由锁定版本的 [PlayCanvas SplatTransform](https://github.com/playcanvas/splat-transform) 导出，场景工具在其公开的 Viewer handle 上工作。可选剪枝调用外部检出的 [PUP 3D-GS](https://github.com/j-alex-hanson/gaussian-splatting-pup)，它采用 Inria 非商用许可，代码不进入本仓库。有关贡献和分支晋级，见[开发流程](branches.md)。

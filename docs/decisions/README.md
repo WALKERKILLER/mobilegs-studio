@@ -81,3 +81,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0011-wide-baseline-sift-retry](0011-wide-baseline-sift-retry.md)
 - [0012-video-frame-selection](0012-video-frame-selection.md)
 - [0013-kiri-style-video-capture](0013-kiri-style-video-capture.md)
+- [0014-ssh-loopback-worker-provisioning](0014-ssh-loopback-worker-provisioning.md)

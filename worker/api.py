@@ -1,5 +1,6 @@
 import os
 import shutil
+import subprocess
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,6 +24,49 @@ from worker.pipeline import cancel_file, pup_tool, reconstruct, splat_transform
 
 ROOT = Path(os.getenv("MGS_WORK_DIR", ".mobilegs/worker")).resolve()
 lock = threading.Lock()
+state_lock = threading.Lock()
+active_run: str | None = None
+
+
+def gpu_info():
+    """Return primary visible GPU telemetry via nvidia-smi, or None when unavailable."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    cmd = [
+        smi,
+        "--query-gpu=name,memory.total,memory.used,utilization.gpu",
+        "--format=csv,noheader,nounits",
+    ]
+    visible = (os.getenv("CUDA_VISIBLE_DEVICES") or "").strip()
+    if visible and visible.lower() not in ("all", "void", "none"):
+        first = visible.split(",", 1)[0].strip()
+        if first:
+            cmd.extend(["-i", first])
+    try:
+        out = subprocess.check_output(
+            cmd,
+            text=True,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    line = next((row.strip() for row in out.splitlines() if row.strip()), "")
+    if not line:
+        return None
+    parts = [part.strip() for part in line.split(",")]
+    if len(parts) < 4:
+        return None
+    try:
+        return {
+            "name": parts[0],
+            "memory_total_mb": int(float(parts[1])),
+            "memory_used_mb": int(float(parts[2])),
+            "utilization": int(float(parts[3])),
+        }
+    except ValueError:
+        return {"name": parts[0]}
 
 
 def keep_runs_enabled():
@@ -67,7 +111,18 @@ def health():
     missing = [name for name in required if not shutil.which(name)]
     if not splat_transform():
         missing.append("splat-transform")
-    return dict(protocol=PROTOCOL, trainer=trainer, missing=missing, pruning=bool(pup_tool()))
+    with state_lock:
+        current_run = active_run
+    return dict(
+        protocol=PROTOCOL,
+        trainer=trainer,
+        missing=missing,
+        pruning=bool(pup_tool()),
+        busy=current_run is not None or lock.locked(),
+        active_run=current_run,
+        gpu=gpu_info(),
+        splat_gpu=os.getenv("MGS_SPLAT_GPU", "cpu"),
+    )
 
 
 def train(key, method, budget, prune):
@@ -102,6 +157,9 @@ def train(key, method, budget, prune):
         }
         update("failed", messages.get(stage, "重建失败"))
     finally:
+        global active_run
+        with state_lock:
+            active_run = None
         cancel_file.reset(token)
         lock.release()
 
@@ -132,6 +190,9 @@ async def submit(
         return dict(existing)
     if not lock.acquire(blocking=False):
         raise HTTPException(409, "节点正在计算")
+    global active_run
+    with state_lock:
+        active_run = key
     try:
         directory = ROOT / key
         directory.mkdir(exist_ok=True)
@@ -141,6 +202,8 @@ async def submit(
             db.execute("INSERT INTO runs VALUES (?,?,NULL)", (key, "selecting"))
         threading.Thread(target=train, args=(key, method, budget, prune), daemon=True).start()
     except BaseException:
+        with state_lock:
+            active_run = None
         lock.release()
         raise
     return {"stage": "selecting"}
