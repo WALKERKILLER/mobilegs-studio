@@ -27,6 +27,10 @@ MGS_TRAINER=splatfacto MGS_STEPS=5000 .venv/bin/python -m experiments.compare ca
 
 每次运行使用新的输出目录。在留出模式下先用训练图像建图，再把测试图像定位到固定模型；固定测试集未完全配准的组记录失败。按独立文件清单向 Nerfstudio 提供训练和评估图像，使用 `ns-eval` 导出 PSNR、SSIM 和 LPIPS。Splatfacto 实验环境需要预先准备 LPIPS 使用的模型权重。所有策略保存同一预算、训练器、步数和种子。`results.jsonl` 保留每一次尝试，`metrics.json` 记录实际入选索引与张数。去重后张数低于预算时，报告实际张数；等张数对照需重新取共同可达预算。
 
+### 视频候选帧画质
+
+[决策 0012](decisions/0012-video-frame-selection.md) 记录了候选帧编码、采样密度和锐度评分的取舍。用下文的 44.78 秒椅子视频做编码对照，固定基线入选的 80 个时间点，参考图为同一时间点直接解码并缩放到 900 × 1600 的 RGB 图。两组候选帧均经过 `save_view()`。把 FFmpeg 默认 JPEG 编码换成 `-q:v 2` 后，80 张图的 PSNR 都提高了，中位数从 32.99 dB 提升到 39.28 dB。这个指标只衡量训练输入的压缩损失。
+
 ## 公共数据试跑
 
 Sceaux Castle 的 11 张照片由 Pierre Moulon 拍摄。一次经真实 HTTP 控制面派发的 Brush 短训练使用全部 11 张，配准 11 张，180 步。从 Worker 选帧开始至资产打包完成为 20.20 秒，PLY 1,627,353 字节，SOG 267,833 字节。另一次固定 8 帧预算的试跑中，均匀、清晰度、新颖度和联合策略各配准了 8 张，耗时依次为 13.73、14.39、13.40、13.43 秒。此组没有独立测试视角，无法判断哪种策略的重建画质更好。可用上面的第一条命令替换数据目录、步数和预算复现；测量只对应本次环境。[公开输入](https://github.com/openMVG/ImageDataset_SceauxCastle)
