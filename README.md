@@ -49,7 +49,7 @@ A phone app, a small control server and any number of GPU workers that turn a wa
 - **Guided capture**: the in-app camera records a slow 1080p, 60 fps video by default, reads the phone's attitude and tracks texture between frames. A dial maps viewing directions on four orbits: low, eye level, high and steep. Each tick lights up once that angle has a sharp, steady view. The capture meets the bar at 20 views, 80% of the eye-level orbit with no gap wider than 30°, and half of the high orbit; the app then suggests the steep and low orbits. Photo mode takes new angles by itself, and you can also import a video or photos.
 - **Live reconstruction**: while the worker runs COLMAP and Brush, the phone shows the selected frames, the solved cameras settling into place with their own thumbnails, the sparse cloud, and training snapshots as they sharpen.
 - **Viewer tools**: scenes open in an offline PlayCanvas viewer that drops to a lighter asset when frames stutter. Tap the surface to measure a path, calibrate it with one known length, pin notes, box a region to export the Gaussians inside or outside it, or share a snapshot with the overlay.
-- **Compute console**: register GPU workers, test their connection, pause scheduling and stop jobs. Uploads and the queue survive an API restart; a run cut off by a worker restart fails cleanly and can be retried.
+- **Ops console**: onboard direct or remote SSH Linux GPU servers (with one-click environment bootstrap and API-managed loopback tunnels), inspect live GPU utilization, upload captures directly from the browser, watch 3D live previews, and open finished HD/Lite viewers and metrics. Uploads and the queue survive an API restart; a run cut off by a worker restart fails cleanly and can be retried.
 - **Research hooks**: frame-selection ablations and an in-viewer render benchmark that exports JSON, described in [research and measurements](docs/research.md).
 
 <p align="center">
@@ -57,7 +57,7 @@ A phone app, a small control server and any number of GPU workers that turn a wa
 &nbsp;
 <img src="docs/images/new-scene.webp" alt="New scene: capture, photos or video" width="31%" />
 </p>
-<p align="center"><img src="docs/images/admin.webp" alt="Compute console listing reconstruction jobs" width="94%" /></p>
+<p align="center"><img src="docs/images/admin.webp" alt="Operations console overview showing GPU cluster telemetry, live reconstruction queue and recent 3D scenes" width="94%" /></p>
 
 ## How it works
 
