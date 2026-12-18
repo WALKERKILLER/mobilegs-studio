@@ -79,3 +79,5 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0009-optional-pup-pruning](0009-optional-pup-pruning.md)
 - [0010-dome-coverage-and-fixed-optics](0010-dome-coverage-and-fixed-optics.md)
 - [0011-wide-baseline-sift-retry](0011-wide-baseline-sift-retry.md)
+- [0012-video-frame-selection](0012-video-frame-selection.md)
+- [0013-kiri-style-video-capture](0013-kiri-style-video-capture.md)

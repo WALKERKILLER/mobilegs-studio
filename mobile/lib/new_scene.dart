@@ -61,7 +61,12 @@ class _NewSceneState extends State<NewScene> {
         chosen =
             await Navigator.push<List<File>>(
               context,
-              MaterialPageRoute(builder: (_) => const CapturePage()),
+              MaterialPageRoute(
+                builder: (_) => CapturePage(
+                  maxBytes:
+                      (limits?['max_bytes'] as int?) ?? defaultMaxUploadBytes,
+                ),
+              ),
             ) ??
             [];
       } else if (source == 'video') {

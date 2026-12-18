@@ -1,4 +1,6 @@
+import shutil
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -169,6 +171,76 @@ def test_selection_and_crop(tmp_path):
         out = tmp_path / "out.ply"
         assert subset(p, out, [-1] * 3, [1] * 3, invert) == 1
         assert out.read_bytes() == header.replace(b"vertex 2", b"vertex 1") + expected
+
+
+def test_diverse_preserves_fine_detail_over_a_small_brightness_change(tmp_path):
+    import numpy as np
+    from PIL import ImageFilter
+    from worker.pipeline import describe
+
+    # Four-pixel stripes vanish on the comparison grid. The blurred frame is
+    # slightly brighter, so novelty alone would prefer it over its sharp neighbour.
+    stripes = np.tile([115] * 4 + [135] * 4, (540, 120)).astype(np.uint8)
+    first, blurred, sharp, last = [tmp_path / f"{i}.png" for i in range(4)]
+    Image.new("L", (80, 60), 90).save(first)
+    Image.fromarray(stripes + 5).filter(ImageFilter.BoxBlur(3)).save(blurred)
+    Image.fromarray(stripes).save(sharp)
+    Image.new("L", (80, 60), 180).save(last)
+
+    paths = [first, first, blurred, sharp, last, last]
+    assert select(paths, 3, "diverse") == [first, sharp, last]
+    assert select(paths, 3, "novel") == [first, blurred, last]
+    quality, descriptor = describe(sharp)
+    portrait = tmp_path / "portrait.png"
+    Image.fromarray(stripes.T).save(portrait)
+    assert describe(portrait)[0] == pytest.approx(quality)
+    assert descriptor.shape == (72, 96)
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        b'{"format":{"duration":"40.0"},"streams":[{"avg_frame_rate":"0/0"}]}',
+        b'{"format":{"duration":"40.0"},"streams":[{"avg_frame_rate":"N/A"}]}',
+        b'{"format":{"duration":"40.0"},"streams":[{}]}',
+    ],
+)
+def test_video_extraction_with_unknown_source_rate(tmp_path, monkeypatch, probe):
+    from worker import pipeline
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: probe)
+    calls = []
+    monkeypatch.setattr(pipeline, "run", lambda *args, **kwargs: calls.append(args))
+    pipeline.extract_frames(tmp_path / "clip.mp4", tmp_path / "frames", 80)
+    (args,) = calls
+    assert args[args.index("-vf") + 1].startswith("fps=10.00000,")
+    assert args[args.index("-q:v") + 1] == 2
+    assert args[args.index("-frames:v") + 1] == 400
+
+
+@pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires FFmpeg"
+)
+@pytest.mark.parametrize("rate,budget,expected", [(30, 3, 15), (30, 8, 24), (10, 8, 10)])
+def test_video_sampling_respects_budget_and_frame_rates(tmp_path, rate, budget, expected):
+    from worker.pipeline import extract_frames
+
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi",
+            "-i", f"testsrc2=size=320x180:rate={rate}:duration=1",
+            "-c:v", "mpeg4", clip,
+        ],
+        check=True,
+        timeout=15,
+    )
+    frames = tmp_path / "frames"
+    assert extract_frames(clip, frames, budget) == pytest.approx(1)
+    candidates = sorted(frames.glob("*.jpg"))
+    assert len(candidates) == expected
+    with Image.open(candidates[-1]) as image:
+        assert image.size == (320, 180)
 
 
 def test_cancel_queued_attempt(studio):

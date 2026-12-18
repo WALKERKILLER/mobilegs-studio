@@ -19,6 +19,9 @@ from worker import preview
 
 cancel_file = ContextVar("cancel_file", default=None)
 LONG_EDGE = 1600
+SHARPNESS_EDGE = 480
+CANDIDATES_PER_VIEW = 5
+MAX_CANDIDATE_FPS = 24
 DEFAULT_STEPS = 5000
 
 
@@ -182,14 +185,20 @@ def save_view(source, target):
 def describe(path):
     with Image.open(path) as frame:
         check_resolution(frame)
-        gray = np.array(ImageOps.grayscale(frame).resize((96, 72)), dtype=np.float32)
+        image = ImageOps.grayscale(frame)
+
+    # Keep exposure and inter-view differences on the same grid across aspect ratios.
+    descriptor = np.asarray(image.resize((96, 72)), dtype=np.float32)
+    clipped = np.mean((descriptor < 10) | (descriptor > 245))
+
+    image.thumbnail((SHARPNESS_EDGE, SHARPNESS_EDGE))
+    gray = np.asarray(image, dtype=np.float32)
     center = gray[1:-1, 1:-1]
     lap = (
         gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:] - 4 * center
     )
-    sharp = min(1.0, np.log1p(lap.var()) / 8)
-    clipped = np.mean((gray < 10) | (gray > 245))
-    return float(sharp - clipped), gray / 255
+    sharp = min(1.0, np.log1p(lap.var()) / 8) if lap.size else 0.0
+    return float(sharp - clipped), descriptor / 255
 
 
 def select(paths, budget, method):
@@ -277,14 +286,11 @@ def scene_geometry(text):
 
 
 def extract_frames(clip, target, budget):
-    """Decode about three candidates per budgeted view, evenly spaced over the clip.
+    """Sample candidates over the whole clip and return its duration in seconds.
 
-    Returns the clip duration in seconds. The view budget is not capped by clip length:
-    a 26.6 s water-dispenser orbit capped at two views per second (52 instead of 117
-    views) reconstructed visibly worse. Near-duplicate frames are already skipped by
-    `select`.
+    Keeps the full view budget regardless of clip length (decisions 0008, 0012).
     """
-    duration = float(
+    probe = json.loads(
         subprocess.check_output(
             [
                 "ffprobe",
@@ -294,17 +300,34 @@ def extract_frames(clip, target, budget):
                 "mov",
                 "-v",
                 "error",
+                "-select_streams",
+                "V:0",
                 "-show_entries",
-                "format=duration",
+                "stream=avg_frame_rate:format=duration",
                 "-of",
-                "csv=p=0",
+                "json",
                 str(clip),
             ],
             timeout=30,
         )
     )
+    streams = probe.get("streams") or []
+    if not streams:
+        raise ValueError("素材中没有视频画面")
+    duration = float(probe.get("format", {}).get("duration", 0))
     if not 0 < duration <= 600:
         raise ValueError("请上传十分钟以内的视频")
+    candidate_limit = CANDIDATES_PER_VIEW * budget
+    fps = min(MAX_CANDIDATE_FPS, candidate_limit / duration)
+    # Avoid repeating low-rate input frames; unknown rates ("0/0", "N/A", missing) stay uncapped.
+    rate = streams[0].get("avg_frame_rate") or ""
+    if "/" in rate:
+        try:
+            numerator, denominator = map(int, rate.split("/", 1))
+        except ValueError:
+            numerator = denominator = 0
+        if numerator > 0 and denominator > 0:
+            fps = min(fps, numerator / denominator)
     target.mkdir()
     run(
         "ffmpeg",
@@ -316,14 +339,18 @@ def extract_frames(clip, target, budget):
         "mov",
         "-i",
         clip,
+        "-map",
+        "0:V:0",
         "-an",
         "-vf",
         (
-            f"fps={min(12, 3 * budget / duration):.5f},"
+            f"fps={fps:.5f},"
             f"scale=min({LONG_EDGE}\\,iw):min({LONG_EDGE}\\,ih):force_original_aspect_ratio=decrease"
         ),
+        "-q:v",
+        2,
         "-frames:v",
-        budget * 3,
+        candidate_limit,
         target / "%04d.jpg",
         timeout=300,
     )
