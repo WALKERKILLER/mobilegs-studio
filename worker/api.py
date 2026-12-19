@@ -20,7 +20,13 @@ from shared.protocol import (
     receive,
     require,
 )
-from worker.pipeline import cancel_file, pup_tool, reconstruct, splat_transform
+from worker.pipeline import (
+    PruningUnavailableError,
+    cancel_file,
+    pup_tool,
+    reconstruct,
+    splat_transform,
+)
 
 ROOT = Path(os.getenv("MGS_WORK_DIR", ".mobilegs/worker")).resolve()
 lock = threading.Lock()
@@ -148,6 +154,8 @@ def train(key, method, budget, prune):
         update("canceled" if marker.exists() else "ready")
     except InterruptedError:
         update("canceled")
+    except PruningUnavailableError as exc:
+        update("failed", str(exc))
     except Exception:
         messages = {
             "selecting": "素材无法解码，或清晰的视角太少",

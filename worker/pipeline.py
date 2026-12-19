@@ -437,6 +437,10 @@ def register_views(root, images, selected, *, single_camera, matcher):
     return db, models, wide
 
 
+class PruningUnavailableError(ValueError):
+    """Raised when a pruned run targets a worker without PUP-3DGS configured."""
+
+
 def pup_tool():
     """Return the PUP-3DGS checkout and its CUDA Python when this node can prune."""
     repo = Path(os.getenv("MGS_PUP_DIR", ""))
@@ -471,7 +475,7 @@ def prune_with_pup(root, dataset):
     """
     tool = pup_tool()
     if not tool:
-        raise ValueError("这个节点没有配置剪枝：需要 MGS_PUP_DIR 和 MGS_PUP_PYTHON")
+        raise PruningUnavailableError("这个节点没有配置剪枝：需要 MGS_PUP_DIR 和 MGS_PUP_PYTHON")
     repo, python = tool
     percent = float(os.getenv("MGS_PUP_PERCENT", "0.8"))
     work = root / "pruning"
@@ -553,6 +557,10 @@ def package(root, camera, trainer):
 
 
 def reconstruct(root, stage, method="diverse", budget=80, holdouts=(), prune=False):
+    if prune and not pup_tool():
+        raise PruningUnavailableError(
+            "当前节点未配置剪枝（PUP-3DGS），请关闭「剪枝精简」或在节点上配置 MGS_PUP_DIR 与 MGS_PUP_PYTHON"
+        )
     times = {}
     start = time.monotonic()
 
