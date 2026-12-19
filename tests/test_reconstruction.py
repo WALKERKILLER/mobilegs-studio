@@ -577,6 +577,33 @@ def test_pruned_scenes_train_longer(monkeypatch):
     assert pipeline.training_steps(prune=True) == 20000
 
 
+def test_prune_without_pup_fails_fast_with_actionable_error(studio, monkeypatch):
+    from worker import pipeline
+
+    _, _, worker = studio
+    monkeypatch.delenv("MGS_PUP_DIR", raising=False)
+    monkeypatch.delenv("MGS_PUP_PYTHON", raising=False)
+    monkeypatch.setattr(
+        pipeline,
+        "unpack",
+        lambda *a, **kw: pytest.fail("unpack must not run when pruning is unavailable"),
+    )
+
+    run_id = uuid4()
+    reply = worker.put(f"/v1/runs/{run_id}?prune=true", content=b"not-even-unpacked")
+    assert reply.status_code == 200
+
+    state = None
+    for _ in range(40):
+        state = worker.get(f"/v1/runs/{run_id}").json()
+        if state["stage"] == "failed":
+            break
+        time.sleep(0.02)
+    assert state and state["stage"] == "failed"
+    assert "剪枝" in (state["error"] or "")
+    assert "MGS_PUP_DIR" in (state["error"] or "")
+
+
 def test_keep_runs_debug_switch(studio, monkeypatch):
     _, _, worker = studio
     kept_id = uuid4()
