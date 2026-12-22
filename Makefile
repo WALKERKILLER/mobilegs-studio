@@ -9,7 +9,7 @@ admin:
 admin-build:
 	npm run build --prefix admin
 mobile-test:
-	cd mobile && flutter analyze --no-pub && flutter test --no-pub
+	cd mobile && flutter analyze --no-pub && flutter test --no-pub && node --test 'test/*.test.cjs'
 test:
 	$(PYTHON) -m pytest -q tests
 gates:
