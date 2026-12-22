@@ -415,77 +415,33 @@ class _ViewerState extends State<ViewerPage> {
 
   /// Names the point just placed in note mode; cancelling drops the point.
   Future<void> name() async {
-    final field = TextEditingController();
-    final label = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('添加标注'),
-        content: TextField(
-          controller: field,
-          autofocus: true,
-          maxLength: 60,
-          decoration: const InputDecoration(labelText: '名称', hintText: '例如：把手'),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, field.text),
-            child: const Text('添加标注'),
-          ),
-        ],
-      ),
+    final label = await showPromptDialog(
+      context,
+      title: '添加标注',
+      action: '添加标注',
+      label: '名称',
+      hint: '例如：把手',
+      maxLength: 60,
     );
-    field.dispose();
+    if (!mounted) return;
     if (label == null || label.trim().isEmpty) return run('undo()');
     run('addNote(${jsonEncode(label)})');
   }
 
   /// Turns the last measured segment into a ruler for every later reading.
   Future<void> calibrate() async {
-    final field = TextEditingController();
-    final cm = await showDialog<double>(
-      context: context,
-      builder: (ctx) {
-        void submit() => Navigator.pop(ctx, double.tryParse(field.text));
-        return AlertDialog(
-          title: const Text('校准尺寸'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('最后一段（当前 ${tools['last']}）在现实中有多长？之后的测量都按这个比例换算。'),
-              const SizedBox(height: 16),
-              TextField(
-                controller: field,
-                autofocus: true,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                decoration: const InputDecoration(
-                  labelText: '实际长度',
-                  suffixText: '厘米',
-                ),
-                onSubmitted: (_) => submit(),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            FilledButton(onPressed: submit, child: const Text('校准')),
-          ],
-        );
-      },
+    final raw = await showPromptDialog(
+      context,
+      title: '校准尺寸',
+      body: '最后一段（当前 ${tools['last']}）在现实中有多长？之后的测量都按这个比例换算。',
+      action: '校准',
+      label: '实际长度',
+      suffix: '厘米',
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
     );
-    field.dispose();
+    final cm = raw == null ? null : double.tryParse(raw.trim());
     final ctl = controller;
-    if (cm == null || cm <= 0 || ctl == null) return;
+    if (!mounted || cm == null || cm <= 0 || ctl == null) return;
     final scale = await ctl.runJavaScriptReturningResult(
       'window.mgs?.calibrate(${cm / 100}) ?? 0',
     );

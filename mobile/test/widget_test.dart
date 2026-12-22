@@ -76,4 +76,88 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+  testWidgets(
+    'Prompt dialog keeps its controller alive while closing as keyboard retracts',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      late BuildContext hostContext;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: studioTheme(Brightness.light),
+          darkTheme: studioTheme(Brightness.dark),
+          builder: (_, child) => BackdropGroup(child: child!),
+          home: Theme(
+            data: studioTheme(Brightness.dark),
+            child: Scaffold(
+              body: Builder(
+                builder: (ctx) {
+                  hostContext = ctx;
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Submit via button while keyboard viewInsets change mid-exit animation.
+      final calibrated = showPromptDialog(
+        hostContext,
+        title: '校准尺寸',
+        body: '最后一段（当前 1.20 单位）在现实中有多长？',
+        action: '校准',
+        label: '实际长度',
+        suffix: '厘米',
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '25.5');
+      await tester.pump();
+      await tester.tap(find.widgetWithText(FilledButton, '校准'));
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump(const Duration(milliseconds: 50));
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(await calibrated, '25.5');
+
+      // Cancel while keyboard viewInsets change mid-exit animation.
+      final renamed = showPromptDialog(
+        hostContext,
+        title: '重命名场景',
+        action: '保存',
+        label: '场景名称',
+        initial: '旧名称',
+        maxLength: 80,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('旧名称'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, '取消'));
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump(const Duration(milliseconds: 50));
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(await renamed, isNull);
+
+      // Submit via keyboard action while keyboard viewInsets retract.
+      final noted = showPromptDialog(
+        hostContext,
+        title: '添加标注',
+        action: '添加标注',
+        label: '名称',
+        hint: '例如：把手',
+        maxLength: 60,
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '把手');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump(const Duration(milliseconds: 50));
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(await noted, '把手');
+    },
+  );
 }

@@ -565,6 +565,99 @@ Future<T?> showGlassSheet<T>(BuildContext context, WidgetBuilder builder) {
   );
 }
 
+/// Prompts for a single line of text and owns its [TextEditingController] until
+/// the dialog route finishes closing and disposes the field.
+Future<String?> showPromptDialog(
+  BuildContext context, {
+  required String title,
+  required String action,
+  required String label,
+  String? body,
+  String? hint,
+  String? suffix,
+  String initial = '',
+  int? maxLength,
+  TextInputType? keyboardType,
+}) => showDialog<String>(
+  context: context,
+  builder: (_) => _PromptDialog(
+    title: title,
+    action: action,
+    label: label,
+    body: body,
+    hint: hint,
+    suffix: suffix,
+    initial: initial,
+    maxLength: maxLength,
+    keyboardType: keyboardType,
+  ),
+);
+
+class _PromptDialog extends StatefulWidget {
+  const _PromptDialog({
+    required this.title,
+    required this.action,
+    required this.label,
+    this.body,
+    this.hint,
+    this.suffix,
+    this.initial = '',
+    this.maxLength,
+    this.keyboardType,
+  });
+  final String title, action, label, initial;
+  final String? body, hint, suffix;
+  final int? maxLength;
+  final TextInputType? keyboardType;
+  @override
+  State<_PromptDialog> createState() => _PromptDialogState();
+}
+
+class _PromptDialogState extends State<_PromptDialog> {
+  late final field = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    field.dispose();
+    super.dispose();
+  }
+
+  void submit() => Navigator.pop(context, field.text);
+
+  @override
+  Widget build(BuildContext context) {
+    final input = TextField(
+      controller: field,
+      autofocus: true,
+      maxLength: widget.maxLength,
+      keyboardType: widget.keyboardType,
+      decoration: InputDecoration(
+        labelText: widget.label,
+        hintText: widget.hint,
+        suffixText: widget.suffix,
+      ),
+      onSubmitted: (_) => submit(),
+    );
+    return AlertDialog(
+      title: Text(widget.title),
+      content: widget.body == null
+          ? input
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [Text(widget.body!), const SizedBox(height: 16), input],
+            ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(onPressed: submit, child: Text(widget.action)),
+      ],
+    );
+  }
+}
+
 /// The Material 3 Expressive loading indicator: a shape that morphs and turns.
 class ShapeLoader extends StatefulWidget {
   const ShapeLoader({super.key, this.size = 48});
