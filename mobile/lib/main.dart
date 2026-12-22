@@ -199,32 +199,16 @@ class _LibraryState extends State<Library> {
   }
 
   Future<void> rename(Map<String, dynamic> s) async {
-    final field = TextEditingController(text: s['name']);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名场景'),
-        content: TextField(
-          controller: field,
-          autofocus: true,
-          maxLength: 80,
-          decoration: const InputDecoration(labelText: '场景名称'),
-          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, field.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+    final raw = await showPromptDialog(
+      context,
+      title: '重命名场景',
+      action: '保存',
+      label: '场景名称',
+      initial: s['name'],
+      maxLength: 80,
     );
-    field.dispose();
-    if (name == null || name.isEmpty || name == s['name']) return;
+    final name = raw?.trim();
+    if (!mounted || name == null || name.isEmpty || name == s['name']) return;
     await attempt(() async {
       await api!.json('PATCH', '/${s['id']}', {'name': name});
       await api!.saveName({...s, 'name': name});

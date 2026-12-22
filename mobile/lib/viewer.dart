@@ -22,6 +22,62 @@ enum Quality {
 
   const Quality(this.label, this.hint);
   final String label, hint;
+
+  String get assetName => this == smooth ? 'lite.html' : 'viewer.html';
+}
+
+class _FrameRateBadge extends StatelessWidget {
+  const _FrameRateBadge(this.fps, this.quality);
+
+  /// Zero means the renderer is idle. A viewer without a sample shows a dash.
+  final int? fps;
+  final Quality quality;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = switch (fps) {
+      null || 0 => null,
+      >= 45 => const Color(0xff91e8b7),
+      >= 25 => const Color(0xffffd47a),
+      _ => const Color(0xffff9992),
+    };
+    final label = Theme.of(context).textTheme.labelMedium!;
+    final reading = fps == 0
+        ? const TextSpan(text: '静止')
+        : TextSpan(
+            children: [
+              TextSpan(
+                text: '${fps ?? '—'}',
+                style: TextStyle(
+                  color: color,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              const TextSpan(text: ' FPS'),
+            ],
+          );
+    return Glass(
+      radius: 18,
+      opaque: true,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Reserve room for three digits so the quality label stays still.
+          SizedBox(
+            width:
+                MediaQuery.textScalerOf(context).scale(label.fontSize!) * 4.2,
+            child: Text.rich(
+              reading,
+              textAlign: TextAlign.center,
+              style: label,
+            ),
+          ),
+          Text(' · ${quality.label}', style: label),
+        ],
+      ),
+    );
+  }
 }
 
 /// What a tap on the model does.
@@ -48,6 +104,10 @@ class _ViewerState extends State<ViewerPage> {
   WebViewController? controller;
   HttpServer? server;
   Quality quality = Quality.auto;
+  Quality renderedQuality = Quality.high;
+  static const fpsKey = 'viewer-show-fps';
+  bool showFps = false;
+  final fps = ValueNotifier<int?>(null);
   String? problem;
   int version = 0;
   bool switched = false, ready = false, hinting = true;
@@ -61,6 +121,11 @@ class _ViewerState extends State<ViewerPage> {
   @override
   void initState() {
     super.initState();
+    SharedPreferences.getInstance().then((prefs) {
+      if (!mounted || prefs.getBool(fpsKey) != true) return;
+      setState(() => showFps = true);
+      if (ready) syncFps();
+    });
     load();
     hintTimer = Timer(const Duration(seconds: 4), () {
       if (mounted) setState(() => hinting = false);
@@ -75,6 +140,7 @@ class _ViewerState extends State<ViewerPage> {
     version++;
     hintTimer?.cancel();
     readyTimer?.cancel();
+    fps.dispose();
     server?.close(force: true);
     super.dispose();
   }
@@ -83,11 +149,34 @@ class _ViewerState extends State<ViewerPage> {
     ..hideCurrentSnackBar()
     ..showSnackBar(SnackBar(content: Text(text)));
 
+  Future<void> toggleFps() async {
+    setState(() => showFps = !showFps);
+    fps.value = null;
+    if (ready) syncFps();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(fpsKey, showFps);
+  }
+
+  Future<void> syncFps() async {
+    final ctl = controller;
+    if (ctl == null) return;
+    if (!showFps) {
+      await ctl.runJavaScript('window.mgsStopFps?.()');
+      return;
+    }
+    final script = await rootBundle.loadString('assets/viewer_fps.js');
+    if (mounted && ctl == controller && showFps) {
+      await ctl.runJavaScript(script);
+    }
+  }
+
   Future<void> load() async {
     final current = ++version;
-    final lite =
-        quality == Quality.smooth || quality == Quality.auto && switched;
+    var preset = quality == Quality.auto
+        ? (switched ? Quality.smooth : Quality.high)
+        : quality;
     readyTimer?.cancel();
+    fps.value = null;
     setState(() {
       controller = null;
       problem = null;
@@ -98,16 +187,13 @@ class _ViewerState extends State<ViewerPage> {
     try {
       File file;
       try {
-        file = await widget.api.asset(
-          widget.scene,
-          lite ? 'lite.html' : 'viewer.html',
-        );
+        file = await widget.api.asset(widget.scene, preset.assetName);
       } catch (_) {
-        if (quality != Quality.auto) rethrow;
-        file = await widget.api.asset(
-          widget.scene,
-          lite ? 'viewer.html' : 'lite.html',
-        );
+        if (current != version || quality != Quality.auto) rethrow;
+        // Offline auto mode may have only one file. If the lite file is
+        // missing, still reduce resolution on the full model.
+        preset = switched ? Quality.balanced : Quality.smooth;
+        file = await widget.api.asset(widget.scene, preset.assetName);
       }
       if (!mounted || current != version) return;
       await server?.close(force: true);
@@ -117,10 +203,15 @@ class _ViewerState extends State<ViewerPage> {
         return;
       }
       server = srv;
+      renderedQuality = preset;
+      if (switched) {
+        say('画面持续卡顿，已切换到${renderedQuality.label}画质');
+        showHint();
+      }
       final url = Uri.http('127.0.0.1:${srv.port}', '/viewer', {
         'lang': 'zh-CN',
         'webgl': '',
-        'quality': quality == Quality.balanced || lite ? 'performance' : 'high',
+        'quality': renderedQuality == Quality.high ? 'high' : 'performance',
         'stochastic': 'off',
         'noui': '',
       });
@@ -150,22 +241,24 @@ class _ViewerState extends State<ViewerPage> {
       await ctl.addJavaScriptChannel(
         'FrameRate',
         onMessageReceived: (m) {
-          if (mounted &&
-              current == version &&
-              quality == Quality.auto &&
-              !switched &&
-              m.message == 'slow') {
-            switched = true;
-            say('画面持续卡顿，已切换到流畅画质');
-            showHint();
-            load();
+          if (!mounted || current != version) return;
+          if (m.message == 'slow') {
+            if (quality == Quality.auto && renderedQuality == Quality.high) {
+              switched = true;
+              load();
+            }
+          } else if (showFps && ready) {
+            final value = int.tryParse(m.message);
+            if (value != null && value >= 0) fps.value = value;
           }
         },
       );
       await ctl.addJavaScriptChannel(
         'SceneReady',
-        onMessageReceived: (_) {
-          if (mounted && current == version) setState(() => ready = true);
+        onMessageReceived: (m) {
+          if (!mounted || current != version) return;
+          setState(() => ready = true);
+          if (showFps && m.message == 'ready') syncFps();
         },
       );
       await ctl.addJavaScriptChannel(
@@ -267,9 +360,13 @@ class _ViewerState extends State<ViewerPage> {
               : NavigationDecision.prevent,
           onPageFinished: (_) async {
             if (current != version) return;
-            await ctl.runJavaScript(
-              '''let t=performance.now(), n=0, slow=0;function sample(now){n++;if(now-t>2000){slow=(n*1000/(now-t)<22)?slow+1:0;n=0;t=now;if(slow>=3){FrameRate.postMessage('slow');return;}}requestAnimationFrame(sample);}setTimeout(()=>requestAnimationFrame(sample),3000);''',
-            );
+            // Keep auto quality independent of the optional badge: an idle
+            // scene draws no frames and must not trigger a downgrade.
+            if (quality == Quality.auto && preset == Quality.high) {
+              await ctl.runJavaScript(
+                '''let t=performance.now(), n=0, slow=0;function sample(now){n++;if(now-t>2000){slow=(n*1000/(now-t)<22)?slow+1:0;n=0;t=now;if(slow>=3){FrameRate.postMessage('slow');return;}}requestAnimationFrame(sample);}setTimeout(()=>requestAnimationFrame(sample),3000);''',
+              );
+            }
             final scale = (await SharedPreferences.getInstance()).getDouble(
               scaleKey,
             );
@@ -285,7 +382,10 @@ class _ViewerState extends State<ViewerPage> {
         ),
       );
       await ctl.loadRequest(url);
-      if (mounted && current == version) setState(() => controller = ctl);
+      if (mounted && current == version) {
+        setState(() => controller = ctl);
+        if (ready && showFps) syncFps();
+      }
     } catch (e) {
       if (mounted && current == version) setState(() => problem = explain(e));
     }
@@ -315,77 +415,33 @@ class _ViewerState extends State<ViewerPage> {
 
   /// Names the point just placed in note mode; cancelling drops the point.
   Future<void> name() async {
-    final field = TextEditingController();
-    final label = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('添加标注'),
-        content: TextField(
-          controller: field,
-          autofocus: true,
-          maxLength: 60,
-          decoration: const InputDecoration(labelText: '名称', hintText: '例如：把手'),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, field.text),
-            child: const Text('添加标注'),
-          ),
-        ],
-      ),
+    final label = await showPromptDialog(
+      context,
+      title: '添加标注',
+      action: '添加标注',
+      label: '名称',
+      hint: '例如：把手',
+      maxLength: 60,
     );
-    field.dispose();
+    if (!mounted) return;
     if (label == null || label.trim().isEmpty) return run('undo()');
     run('addNote(${jsonEncode(label)})');
   }
 
   /// Turns the last measured segment into a ruler for every later reading.
   Future<void> calibrate() async {
-    final field = TextEditingController();
-    final cm = await showDialog<double>(
-      context: context,
-      builder: (ctx) {
-        void submit() => Navigator.pop(ctx, double.tryParse(field.text));
-        return AlertDialog(
-          title: const Text('校准尺寸'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('最后一段（当前 ${tools['last']}）在现实中有多长？之后的测量都按这个比例换算。'),
-              const SizedBox(height: 16),
-              TextField(
-                controller: field,
-                autofocus: true,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                decoration: const InputDecoration(
-                  labelText: '实际长度',
-                  suffixText: '厘米',
-                ),
-                onSubmitted: (_) => submit(),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            FilledButton(onPressed: submit, child: const Text('校准')),
-          ],
-        );
-      },
+    final raw = await showPromptDialog(
+      context,
+      title: '校准尺寸',
+      body: '最后一段（当前 ${tools['last']}）在现实中有多长？之后的测量都按这个比例换算。',
+      action: '校准',
+      label: '实际长度',
+      suffix: '厘米',
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
     );
-    field.dispose();
+    final cm = raw == null ? null : double.tryParse(raw.trim());
     final ctl = controller;
-    if (cm == null || cm <= 0 || ctl == null) return;
+    if (!mounted || cm == null || cm <= 0 || ctl == null) return;
     final scale = await ctl.runJavaScriptReturningResult(
       'window.mgs?.calibrate(${cm / 100}) ?? 0',
     );
@@ -499,8 +555,8 @@ class _ViewerState extends State<ViewerPage> {
             opaque: true,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             child: Text(
-              quality == Quality.auto && switched
-                  ? '已切换到流畅画质'
+              switched
+                  ? '已切换到${renderedQuality.label}画质'
                   : '${quality.label} · ${quality.hint}',
               style: t.bodySmall,
             ),
@@ -711,6 +767,12 @@ class _ViewerState extends State<ViewerPage> {
               subtitle: Text(q.hint),
             ),
           ),
+        const PopupMenuDivider(),
+        CheckedPopupMenuItem(
+          checked: showFps,
+          onTap: toggleFps,
+          child: const Text('显示实时帧率'),
+        ),
       ],
     );
     return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -802,6 +864,18 @@ class _ViewerState extends State<ViewerPage> {
                   ],
                 ),
               ),
+              if (showFps && !covered)
+                Positioned(
+                  left: 12,
+                  top: MediaQuery.paddingOf(context).top + 64,
+                  child: IgnorePointer(
+                    child: ValueListenableBuilder<int?>(
+                      valueListenable: fps,
+                      builder: (_, value, _) =>
+                          _FrameRateBadge(value, renderedQuality),
+                    ),
+                  ),
+                ),
             ],
           ),
           bottomNavigationBar: SafeArea(

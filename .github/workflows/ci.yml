@@ -63,7 +63,11 @@ jobs:
         with: {persist-credentials: false}
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with: {flutter-version: '3.50.1', channel: stable, cache: true}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: {node-version: 24}
       - run: flutter pub get --enforce-lockfile && flutter analyze --no-pub && flutter test --no-pub
+        working-directory: mobile
+      - run: node --test 'test/*.test.cjs'
         working-directory: mobile
   gate:
     name: integration-gate
