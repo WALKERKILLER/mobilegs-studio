@@ -110,6 +110,7 @@ export type CaptureLimits = {
   min_images: number
   max_files: number
   max_bytes: number
+  max_video_seconds: number
 }
 
 export type NodePayload = {

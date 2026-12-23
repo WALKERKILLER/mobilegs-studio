@@ -14,7 +14,14 @@ from zipfile import ZIP_STORED, ZipFile
 import numpy as np
 from PIL import Image, ImageOps
 
-from shared.protocol import IMAGE_TYPES, MAX_BYTES, MAX_FILES, MIN_IMAGES, VIDEO_TYPES
+from shared.protocol import (
+    IMAGE_TYPES,
+    MAX_BYTES,
+    MAX_FILES,
+    MAX_VIDEO_SECONDS,
+    MIN_IMAGES,
+    VIDEO_TYPES,
+)
 from worker import preview
 
 cancel_file = ContextVar("cancel_file", default=None)
@@ -315,7 +322,7 @@ def extract_frames(clip, target, budget):
     if not streams:
         raise ValueError("素材中没有视频画面")
     duration = float(probe.get("format", {}).get("duration", 0))
-    if not 0 < duration <= 600:
+    if not 0 < duration <= MAX_VIDEO_SECONDS:
         raise ValueError("请上传十分钟以内的视频")
     candidate_limit = CANDIDATES_PER_VIEW * budget
     fps = min(MAX_CANDIDATE_FPS, candidate_limit / duration)

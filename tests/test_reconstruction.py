@@ -288,15 +288,71 @@ def test_initial_view_from_registered_photo(tmp_path):
 
 
 def test_capture_limits_match_worker(studio):
-    from shared.protocol import IMAGE_TYPES, MAX_FILES, MIN_IMAGES
+    from shared.protocol import (
+        IMAGE_TYPES,
+        MAX_BYTES,
+        MAX_FILES,
+        MAX_VIDEO_SECONDS,
+        MIN_IMAGES,
+    )
 
-    client, _, _ = studio
+    client, _, worker = studio
     limits = client.get("/v1/scenes/capture-limits").json()
     assert (set(limits["images"]), limits["max_files"], limits["min_images"]) == (
         IMAGE_TYPES,
         MAX_FILES,
         MIN_IMAGES,
     )
+    assert (limits["max_bytes"], limits["max_video_seconds"]) == (
+        MAX_BYTES,
+        MAX_VIDEO_SECONDS,
+    )
+    assert worker.get("/v1/health").json()["max_bytes"] == MAX_BYTES
+
+
+def test_upload_limit_is_configurable_but_bounded(monkeypatch):
+    from shared.protocol import GIB, size_text, upload_limit
+
+    monkeypatch.delenv("MGS_MAX_UPLOAD_BYTES", raising=False)
+    assert upload_limit() == 4 * GIB
+    monkeypatch.setenv("MGS_MAX_UPLOAD_BYTES", str(16 * GIB))
+    assert upload_limit() == 16 * GIB
+    for invalid in ("0", "-1", "4GiB", "1e9", "²"):
+        monkeypatch.setenv("MGS_MAX_UPLOAD_BYTES", invalid)
+        with pytest.raises(RuntimeError, match="MGS_MAX_UPLOAD_BYTES"):
+            upload_limit()
+    assert (size_text(4 * GIB), size_text(512 * 2**20), size_text(GIB * 3 // 2)) == (
+        "4 GiB",
+        "512 MiB",
+        "1.5 GiB",
+    )
+
+
+def test_upload_over_the_configured_limit_is_refused(studio, monkeypatch):
+    client, _, _ = studio
+    monkeypatch.setattr(api, "MAX_BYTES", 8)
+    scene = "/v1/scenes/" + client.post("/v1/scenes", json={"name": "big"}).json()["id"]
+    client.put(scene + "/media/0?ext=.jpg", content=b"12345").raise_for_status()
+    reply = client.put(scene + "/media/1?ext=.jpg", content=b"12345")
+    assert reply.status_code == 413 and "素材总计超过" in reply.json()["detail"]
+    assert list((api.ROOT / "incoming").iterdir()) == []
+
+
+def test_node_with_a_smaller_limit_fails_the_scene_clearly(studio, monkeypatch):
+    from contextlib import nullcontext
+
+    client, admin, worker = studio
+    monkeypatch.setattr(api, "worker_client", lambda origin: nullcontext(worker))
+    monkeypatch.setattr(gpu.shutil, "which", lambda name: "/fixture")
+    monkeypatch.setattr(gpu, "MAX_BYTES", 1)
+    id = client.post("/v1/scenes", json={"name": "large"}).json()["id"]
+    client.put(f"/v1/scenes/{id}/media/0?ext=.mp4", content=b"x" * 70000).raise_for_status()
+    client.post(f"/v1/scenes/{id}/submit").raise_for_status()
+    admin.post("/v1/admin/nodes", json={"name": "GPU", "origin": "http://localhost:9000"})
+    api.tick()
+    row = client.get(f"/v1/scenes/{id}").json()
+    assert row["stage"] == "failed" and "MGS_MAX_UPLOAD_BYTES" in row["error"]
+    assert list(gpu.ROOT.glob("*/input.zip")) == []
 
 
 def test_probe_names_missing_tools(studio, monkeypatch):
