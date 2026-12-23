@@ -213,7 +213,7 @@ void main() {
   test(
     'a recording at the default preset fits the upload limit for minutes',
     () {
-      const maxBytes = defaultMaxUploadBytes;
+      const maxBytes = 512 * 1024 * 1024;
       final seconds = recordingLimit(maxBytes, ResolutionPreset.veryHigh);
       expect(seconds, greaterThanOrEqualTo(180));
       expect(
@@ -226,6 +226,21 @@ void main() {
       );
     },
   );
+
+  test('a large upload limit still stops at the longest video accepted', () {
+    expect(
+      recordingLimit(defaultMaxUploadBytes, ResolutionPreset.veryHigh),
+      defaultMaxVideoSeconds,
+    );
+    expect(
+      recordingLimit(
+        defaultMaxUploadBytes,
+        ResolutionPreset.ultraHigh,
+        maxSeconds: 300,
+      ),
+      300,
+    );
+  });
 
   test(
     'Android FPS fallback passes an explicit 30 fps to override CameraX state',

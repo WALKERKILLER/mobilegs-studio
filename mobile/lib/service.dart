@@ -40,6 +40,11 @@ const methodNames = {
   'uniform': '均匀取帧',
 };
 
+/// How long one media file may take to upload: 15 minutes plus the time it
+/// needs at 512 KiB/s, so a slow link can still finish a multi-GiB video.
+Duration uploadTimeout(int bytes) =>
+    Duration(seconds: 15 * 60 + bytes ~/ (512 * 1024));
+
 /// A sentence the person can act on, for any failure a request can raise.
 String explain(Object error) => switch (error) {
   StateError(:final message) => message,
@@ -234,7 +239,7 @@ class StudioApi {
           await check(r);
           await r.stream.drain<void>();
         }),
-      ], eagerError: true).timeout(const Duration(minutes: 15));
+      ], eagerError: true).timeout(uploadTimeout(sizes[i]));
     }
     await json('POST', '/$id/submit');
   }

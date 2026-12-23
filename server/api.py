@@ -27,11 +27,14 @@ from starlette.background import BackgroundTask
 from server.crop import subset
 from server.ssh_nodes import SshConfig, SshNodeManager, allocate_local_port
 from shared.protocol import (
+    ARCHIVE_OVERHEAD,
     ASSETS,
     FINISHED,
     IMAGE_TYPES,
+    LEGACY_MAX_BYTES,
     MAX_BYTES,
     MAX_FILES,
+    MAX_VIDEO_SECONDS,
     MIN_IMAGES,
     PROTOCOL,
     VIDEO_TYPES,
@@ -39,6 +42,7 @@ from shared.protocol import (
     preview_revision,
     receive,
     require,
+    size_text,
 )
 
 ROOT = Path(os.getenv("MGS_API_DIR", ".mobilegs/api")).resolve()
@@ -244,7 +248,7 @@ def tick():
                 if result.status_code == 404:
                     if row["stage"] not in ("queued", "dispatching"):
                         raise RuntimeError("节点丢失了这次重建，请重试")
-                    check_worker(client)
+                    info = check_worker(client)
                     with database(ROOT) as db:
                         claimed = db.execute(
                             "UPDATE scenes SET stage='dispatching' WHERE id=? AND run=? AND stage IN ('queued','dispatching')",
@@ -256,6 +260,12 @@ def tick():
                     # scene would hold this node forever.
                     if not (root / "input.zip").is_file():
                         raise RuntimeError("找不到上传的素材，请重新创建场景")
+                    accepted = int(info.get("max_bytes", LEGACY_MAX_BYTES))
+                    if (root / "input.zip").stat().st_size > accepted + ARCHIVE_OVERHEAD:
+                        raise RuntimeError(
+                            f"素材超过节点的 {size_text(accepted)} 上限，"
+                            "请在节点设置 MGS_MAX_UPLOAD_BYTES 后重试"
+                        )
                     with (root / "input.zip").open("rb") as media:
                         result = client.put(
                             url,
@@ -387,6 +397,7 @@ def capture_limits():
         "min_images": MIN_IMAGES,
         "max_files": MAX_FILES,
         "max_bytes": MAX_BYTES,
+        "max_video_seconds": MAX_VIDEO_SECONDS,
     }
 
 
@@ -463,7 +474,7 @@ async def upload(
             name = f"{index:04}"
             others = [p for p in root.iterdir() if p.stem != name]
             if sum(p.stat().st_size for p in others) + path.stat().st_size > MAX_BYTES:
-                raise HTTPException(413, "素材总计超过 512 MiB")
+                raise HTTPException(413, f"素材总计超过 {size_text(MAX_BYTES)}")
             path.replace(root / (name + ext))
             for p in root.glob(name + ".*"):
                 if p.suffix != ext:

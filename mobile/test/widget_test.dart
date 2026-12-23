@@ -23,6 +23,13 @@ class CaptureApi extends StudioApi {
 }
 
 void main() {
+  test('A multi-GiB upload gets time to finish on a slow link', () {
+    expect(uploadTimeout(1024), const Duration(minutes: 15));
+    expect(
+      uploadTimeout(4 * 1024 * 1024 * 1024),
+      greaterThan(const Duration(hours: 2)),
+    );
+  });
   test('Remote credentials require HTTPS and an origin', () {
     expect(
       StudioApi.normalize('https://studio.example.org/'),

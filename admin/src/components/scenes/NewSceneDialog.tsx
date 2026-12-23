@@ -45,7 +45,7 @@ export function NewSceneDialog({
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0)
-  const maxBytes = limits?.max_bytes ?? 512 * 1024 * 1024
+  const maxBytes = limits?.max_bytes ?? 4 * 1024 * 1024 * 1024
 
   function validateFiles(picked: File[]): string {
     if (!picked.length) return "请选择一段视频，或至少 3 张照片。"

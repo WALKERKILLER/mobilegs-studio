@@ -8,6 +8,7 @@ PORT="9000"
 GPU_INDEX=""
 WORK_DIR=""
 STEPS="${MGS_STEPS:-5000}"
+MAX_UPLOAD_BYTES="${MGS_MAX_UPLOAD_BYTES:-}"
 BRUSH_VERSION="v0.3.0"
 BRUSH_URL="https://github.com/ArthurBrussee/brush/releases/download/${BRUSH_VERSION}/brush-app-x86_64-unknown-linux-gnu.tar.xz"
 BRUSH_SHA256="4f0f9a8785d1951c62df26aae247c02c5bba32b00f40b06df4e1c9b867399e20"
@@ -21,6 +22,9 @@ Usage: bootstrap-worker.sh [options]
   --gpu INDEX       CUDA_VISIBLE_DEVICES index for this worker unit (optional)
   --work-dir PATH   Exclusive worker state/run directory (default: <dir>/data/port-<port>)
   --steps N         Default Brush training steps (default: 5000)
+  --max-upload-bytes N
+                    Largest scene upload the Worker accepts (default: 4 GiB);
+                    match the API's MGS_MAX_UPLOAD_BYTES
   --check-only      Report detected environment without installing or starting
 EOF
 }
@@ -32,6 +36,7 @@ while [ "$#" -gt 0 ]; do
     --gpu) GPU_INDEX="$2"; shift 2 ;;
     --work-dir) WORK_DIR="$2"; shift 2 ;;
     --steps) STEPS="$2"; shift 2 ;;
+    --max-upload-bytes) MAX_UPLOAD_BYTES="$2"; shift 2 ;;
     --check-only) CHECK_ONLY="1"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -45,6 +50,10 @@ if [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
   echo "Port must be between 1024 and 65535: $PORT" >&2
   exit 2
 fi
+case "$MAX_UPLOAD_BYTES" in
+  '') ;;
+  *[!0-9]*|0) echo "Invalid upload limit: $MAX_UPLOAD_BYTES" >&2; exit 2 ;;
+esac
 if [ -n "$GPU_INDEX" ]; then
   case "$GPU_INDEX" in
     *[!0-9,]*) echo "Invalid GPU index: $GPU_INDEX" >&2; exit 2 ;;
@@ -237,6 +246,9 @@ chmod 600 "$TMP_ENV"
   printf 'MGS_WORK_DIR=%q\n' "$WORK_DIR"
   printf 'MGS_STEPS=%q\n' "$STEPS"
   printf 'MGS_SPLAT_GPU=%q\n' "$SPLAT_GPU"
+  if [ -n "$MAX_UPLOAD_BYTES" ]; then
+    printf 'MGS_MAX_UPLOAD_BYTES=%q\n' "$MAX_UPLOAD_BYTES"
+  fi
   if [ -n "$GPU_INDEX" ]; then
     printf 'CUDA_VISIBLE_DEVICES=%q\n' "$GPU_INDEX"
   fi
@@ -265,6 +277,9 @@ log "Starting MobileGS Worker on 127.0.0.1:${PORT}..."
   export MGS_WORK_DIR="$WORK_DIR"
   export MGS_STEPS="$STEPS"
   export MGS_SPLAT_GPU="$SPLAT_GPU"
+  if [ -n "$MAX_UPLOAD_BYTES" ]; then
+    export MGS_MAX_UPLOAD_BYTES="$MAX_UPLOAD_BYTES"
+  fi
   if [ -n "$GPU_INDEX" ]; then
     export CUDA_VISIBLE_DEVICES="$GPU_INDEX"
   fi

@@ -11,6 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from shared.protocol import (
+    ARCHIVE_OVERHEAD,
     ASSETS,
     FINISHED,
     MAX_BYTES,
@@ -128,6 +129,7 @@ def health():
         active_run=current_run,
         gpu=gpu_info(),
         splat_gpu=os.getenv("MGS_SPLAT_GPU", "cpu"),
+        max_bytes=MAX_BYTES,
     )
 
 
@@ -204,7 +206,7 @@ async def submit(
     try:
         directory = ROOT / key
         directory.mkdir(exist_ok=True)
-        path = await receive(request, directory, MAX_BYTES + 65536)
+        path = await receive(request, directory, MAX_BYTES + ARCHIVE_OVERHEAD)
         path.replace(directory / "input.zip")
         with database(ROOT) as db:
             db.execute("INSERT INTO runs VALUES (?,?,NULL)", (key, "selecting"))

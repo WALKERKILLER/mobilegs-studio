@@ -44,9 +44,10 @@ const captureFps = 60, fallbackCaptureFps = 30;
 int? requestedCaptureFps({required bool fastFrames, required bool android}) =>
     fastFrames ? captureFps : (android ? fallbackCaptureFps : null);
 
-/// Fallback upload limit used when the server's `/capture-limits` response has
-/// not arrived yet, matching `shared/protocol.py`'s 512 MiB limit.
-const defaultMaxUploadBytes = 512 * 1024 * 1024;
+/// Fallback limits used when the server's `/capture-limits` response has not
+/// arrived yet, matching the defaults in `shared/protocol.py`.
+const defaultMaxUploadBytes = 4 * 1024 * 1024 * 1024;
+const defaultMaxVideoSeconds = 600;
 
 /// Video bit rate for each preset, in bits per second.
 int captureBitrate(ResolutionPreset preset) => switch (preset) {
@@ -56,9 +57,16 @@ int captureBitrate(ResolutionPreset preset) => switch (preset) {
 };
 
 /// Longest recording, in whole seconds, that fits [maxBytes] at [preset]'s
-/// bit rate, keeping a tenth for the container and encoder overshoot.
-int recordingLimit(int maxBytes, ResolutionPreset preset) =>
-    (maxBytes * 8 * .9 / captureBitrate(preset)).floor();
+/// bit rate, keeping a tenth for the container and encoder overshoot, and
+/// that the worker still accepts ([maxSeconds]).
+int recordingLimit(
+  int maxBytes,
+  ResolutionPreset preset, {
+  int maxSeconds = defaultMaxVideoSeconds,
+}) => math.min(
+  maxSeconds,
+  (maxBytes * 8 * .9 / captureBitrate(preset)).floor(),
+);
 
 /// Countdown prompt shown during the last 15 seconds before auto-stop, or null.
 String? recordingCountdownNotice(int elapsed, int limit) {
@@ -71,10 +79,16 @@ String? recordingCountdownNotice(int elapsed, int limit) {
 /// phone circles the subject, tracked texture shows how well each view
 /// overlaps the last one, and photos take themselves when a new angle is steady.
 ///
-/// A recording stops by itself before it outgrows [maxBytes], the server's upload limit.
+/// A recording stops by itself before it outgrows [maxBytes], the server's
+/// upload limit, or runs longer than [maxSeconds], the longest video it accepts.
 class CapturePage extends StatefulWidget {
-  const CapturePage({super.key, this.maxBytes = defaultMaxUploadBytes});
+  const CapturePage({
+    super.key,
+    this.maxBytes = defaultMaxUploadBytes,
+    this.maxSeconds = defaultMaxVideoSeconds,
+  });
   final int? maxBytes;
+  final int maxSeconds;
   @override
   State<CapturePage> createState() => _CaptureState();
 }
@@ -117,8 +131,12 @@ class _CaptureState extends State<CapturePage>
   int get views => video ? marks : photos.length;
   Shortfall? get missing => shortfall(scan, views);
   int? get limit => widget.maxBytes == null
-      ? null
-      : recordingLimit(widget.maxBytes!, resolution);
+      ? widget.maxSeconds
+      : recordingLimit(
+          widget.maxBytes!,
+          resolution,
+          maxSeconds: widget.maxSeconds,
+        );
   int get seconds => recordingSince == null
       ? 0
       : math.max(0, DateTime.now().difference(recordingSince!).inSeconds);

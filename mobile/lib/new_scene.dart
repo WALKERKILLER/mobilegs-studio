@@ -65,6 +65,9 @@ class _NewSceneState extends State<NewScene> {
                 builder: (_) => CapturePage(
                   maxBytes:
                       (limits?['max_bytes'] as int?) ?? defaultMaxUploadBytes,
+                  maxSeconds:
+                      (limits?['max_video_seconds'] as int?) ??
+                      defaultMaxVideoSeconds,
                 ),
               ),
             ) ??

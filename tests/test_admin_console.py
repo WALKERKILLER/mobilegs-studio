@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server import api, ssh_nodes
-from shared.protocol import ASSETS, PROTOCOL, database
+from shared.protocol import ASSETS, MAX_BYTES, PROTOCOL, database
 from worker import api as worker_api
 
 ADMIN = {"Authorization": "Bearer admin-secret"}
@@ -310,6 +310,10 @@ def test_ssh_node_secrets_never_persist_or_leak_and_concurrent_provision_safe(ad
     assert all(worker_key not in " ".join(cmd) for cmd in recorded_cmds)
     assert all(ssh_password not in " ".join(cmd) for cmd in recorded_cmds)
     assert all(worker_key not in json.dumps(e) for e in recorded_envs)
+    # The provisioned node accepts every archive this API lets a scene upload
+    assert any(
+        f"--max-upload-bytes {MAX_BYTES}" in " ".join(cmd) for cmd in recorded_cmds
+    )
     assert all(ssh_password not in json.dumps(e) for e in recorded_envs)
 
     # Logs must mask both SSH password and worker bearer token
@@ -597,3 +601,11 @@ def test_bootstrap_worker_script_syntax_and_check_only(tmp_path):
         timeout=10,
     )
     assert "[bootstrap] Directory:" in res.stdout
+    for invalid in ("0", "4GiB"):
+        refused = subprocess.run(
+            ["bash", str(script), "--max-upload-bytes", invalid, "--check-only"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert refused.returncode == 2 and "upload limit" in refused.stderr

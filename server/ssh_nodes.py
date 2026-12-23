@@ -26,6 +26,8 @@ from typing import Callable
 
 from pydantic import BaseModel, Field, field_validator
 
+from shared.protocol import MAX_BYTES
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOST_RE = re.compile(r"^[A-Za-z0-9._:\-]+$")
 USER_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
@@ -488,6 +490,9 @@ class SshNodeManager:
                     str(config.remote_port),
                     "--steps",
                     str(steps),
+                    # The node must accept every archive this API lets a scene upload.
+                    "--max-upload-bytes",
+                    str(MAX_BYTES),
                 ]
                 if config.gpu_index:
                     boot_parts.extend(["--gpu", shlex.quote(config.gpu_index)])
