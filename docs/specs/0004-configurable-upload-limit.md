@@ -1,7 +1,8 @@
 # Configurable upload limit
 
 Artifact-Version: 1
-Status: Draft
+Status: Approved
+Approved-By: maintainer (2026-12-23)
 
 ## Intent
 

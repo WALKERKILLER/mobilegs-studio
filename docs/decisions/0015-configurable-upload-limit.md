@@ -32,4 +32,4 @@ An operator-set bound keeps both protections and needs one variable on the API a
 
 ## Links
 
-[Mobile reconstruction spec](../specs/0001-mobile-reconstruction.md) · [Draft: configurable upload limit](../specs/draft-configurable-upload-limit.md) · [Guided video capture](0013-kiri-style-video-capture.md) · [Independent compute workers](0004-independent-compute-workers.md)
+[Mobile reconstruction spec](../specs/0001-mobile-reconstruction.md) · [Configurable upload limit spec](../specs/0004-configurable-upload-limit.md) · [Guided video capture](0013-kiri-style-video-capture.md) · [Independent compute workers](0004-independent-compute-workers.md)
