@@ -546,6 +546,150 @@ def test_register_views_retries_with_wide_sift(tmp_path, monkeypatch):
         pipeline.register_views(tmp_path / "d", tmp_path, 80, **options)
 
 
+def test_effective_cpus_and_colmap_mapper_gpu_tuning(tmp_path, monkeypatch):
+    from worker import pipeline
+
+    # Respect cgroup v2 hierarchy via /proc/self/cgroup (taking tightest ancestor quota)
+    monkeypatch.delenv("MGS_THREADS", raising=False)
+    monkeypatch.setattr(pipeline.os, "sched_getaffinity", lambda _pid: set(range(128)), raising=False)
+    cg_root = tmp_path / "cgroup"
+    slice_dir = cg_root / "system.slice" / "worker.service"
+    slice_dir.mkdir(parents=True)
+    (cg_root / "system.slice" / "cpu.max").write_text("1400000 100000\n")
+    (slice_dir / "cpu.max").write_text("max 100000\n")
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/system.slice/worker.service\n")
+    assert (
+        pipeline.effective_cpus(
+            cgroup_v1_quota=tmp_path / "none",
+            cgroup_v1_period=tmp_path / "none",
+            proc_cgroup=proc_cg,
+            cgroup_root=cg_root,
+        )
+        == 14
+    )
+
+    # Fall back to cgroup v1 quota/period when v2 is absent
+    v1_quota = tmp_path / "cfs_quota_us"
+    v1_period = tmp_path / "cfs_period_us"
+    v1_quota.write_text("600000\n")
+    v1_period.write_text("100000\n")
+    assert (
+        pipeline.effective_cpus(
+            cgroup_v2=tmp_path / "missing_v2",
+            cgroup_v1_quota=v1_quota,
+            cgroup_v1_period=v1_period,
+        )
+        == 6
+    )
+
+    # MGS_THREADS overrides cgroup detection; non-positive or non-integer values fail clearly
+    monkeypatch.setenv("MGS_THREADS", "4")
+    assert pipeline.effective_cpus(cgroup_v2=tmp_path / "missing_v2") == 4
+    for bad in ("0", "-2", "four"):
+        monkeypatch.setenv("MGS_THREADS", bad)
+        with pytest.raises(ValueError, match="MGS_THREADS"):
+            pipeline.effective_cpus(cgroup_v2=tmp_path / "missing_v2")
+    monkeypatch.delenv("MGS_THREADS", raising=False)
+
+    # colmap_command_flags parses --Section.option flags and rejects non-zero exit codes
+    pipeline.colmap_command_flags.cache_clear()
+    monkeypatch.setattr(pipeline.shutil, "which", lambda name: "/usr/bin/colmap" if name == "colmap" else None)
+
+    def fake_help(cmd, **_kwargs):
+        if cmd[1] == "mapper":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="  --Mapper.num_threads arg (=-1)\n  --Mapper.ba_use_gpu arg (=0)\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Unknown command --Fake.opt\n")
+
+    monkeypatch.setattr(pipeline.subprocess, "run", fake_help)
+    assert pipeline.colmap_command_flags("mapper") == frozenset({"--Mapper.num_threads", "--Mapper.ba_use_gpu"})
+    assert pipeline.colmap_command_flags("global_mapper") == frozenset()
+    pipeline.colmap_command_flags.cache_clear()
+
+    # End-to-end wiring through solve_poses -> match_features + mapper (flags, ordering, and thread_env)
+    flag_table = {
+        "feature_extractor": frozenset({"--FeatureExtraction.num_threads"}),
+        "exhaustive_matcher": frozenset({"--FeatureMatching.num_threads"}),
+        "mapper": frozenset(
+            {
+                "--Mapper.num_threads",
+                "--Mapper.ba_use_gpu",
+                "--Mapper.ba_global_ignore_redundant_points3D",
+            }
+        ),
+        "global_mapper": frozenset(
+            {
+                "--GlobalMapper.num_threads",
+                "--GlobalMapper.gp_use_gpu",
+                "--GlobalMapper.ba_ceres_use_gpu",
+            }
+        ),
+    }
+    monkeypatch.setattr(pipeline, "colmap_command_flags", lambda sub: flag_table.get(sub, frozenset()))
+    monkeypatch.setattr(pipeline, "has_cuda_gpu", lambda: True)
+    monkeypatch.setenv("MGS_THREADS", "14")
+    monkeypatch.delenv("MGS_MAPPER", raising=False)
+    monkeypatch.delenv("MGS_BA_GPU", raising=False)
+
+    recorded = []
+    monkeypatch.setattr(pipeline, "run", lambda *args, **kwargs: recorded.append((args, kwargs.get("env"))))
+    run_root = tmp_path / "pose_run"
+    run_root.mkdir()
+    pipeline.solve_poses(run_root, tmp_path / "images", single_camera=True, matcher="exhaustive", wide=False)
+    assert [args[1] for args, _ in recorded] == ["feature_extractor", "exhaustive_matcher", "mapper"]
+    assert recorded[0][0][recorded[0][0].index("--FeatureExtraction.num_threads") + 1] == "14"
+    assert recorded[1][0][recorded[1][0].index("--FeatureMatching.num_threads") + 1] == "14"
+    mapper_args, mapper_env = recorded[2]
+    assert mapper_args[-2:] == ("--output_path", run_root / "sparse")
+    assert "--Mapper.num_threads" in mapper_args and mapper_args[mapper_args.index("--Mapper.num_threads") + 1] == "14"
+    assert "--Mapper.ba_use_gpu" in mapper_args and mapper_args[mapper_args.index("--Mapper.ba_use_gpu") + 1] == "1"
+    assert "--Mapper.ba_global_ignore_redundant_points3D" in mapper_args
+    assert all(env["OMP_NUM_THREADS"] == "14" and env["OPENBLAS_NUM_THREADS"] == "14" for _, env in recorded)
+
+    # MGS_BA_GPU=0 explicitly disables GPU BA while keeping thread cap
+    monkeypatch.setenv("MGS_BA_GPU", "0")
+    sub, opts = pipeline.mapper_options(8)
+    assert sub == "mapper"
+    assert opts[opts.index("--Mapper.ba_use_gpu") + 1] == "0"
+    assert opts[:2] == ["--Mapper.num_threads", "8"]
+
+    # MGS_MAPPER=global selects COLMAP 4.2 global_mapper with GPU positioning & GPU Ceres BA
+    monkeypatch.setenv("MGS_MAPPER", "global")
+    monkeypatch.setenv("MGS_BA_GPU", "1")
+    sub, opts = pipeline.mapper_options(14)
+    assert sub == "global_mapper"
+    assert opts == [
+        "--GlobalMapper.num_threads",
+        "14",
+        "--GlobalMapper.gp_use_gpu",
+        "1",
+        "--GlobalMapper.ba_ceres_use_gpu",
+        "1",
+    ]
+
+    # Unsupported global_mapper or forced MGS_BA_GPU=1 without flag raise clear errors
+    monkeypatch.setattr(pipeline, "colmap_command_flags", lambda _sub: frozenset())
+    with pytest.raises(ValueError, match="global_mapper"):
+        pipeline.mapper_options(14)
+    monkeypatch.setenv("MGS_MAPPER", "incremental")
+    with pytest.raises(ValueError, match="ba_use_gpu"):
+        pipeline.mapper_options(14)
+
+    # Invalid MGS_MAPPER / MGS_BA_GPU fail cleanly
+    monkeypatch.setenv("MGS_MAPPER", "bogus")
+    with pytest.raises(ValueError):
+        pipeline.mapper_options(14)
+    monkeypatch.setenv("MGS_MAPPER", "incremental")
+    monkeypatch.setenv("MGS_BA_GPU", "maybe")
+    with pytest.raises(ValueError):
+        pipeline.mapper_options(14)
+
+
 def test_package_encodes_on_configured_device(tmp_path, monkeypatch):
     from worker import pipeline
 
