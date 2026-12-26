@@ -116,10 +116,40 @@ def check_cancel():
         raise InterruptedError("任务已取消")
 
 
+def _cgroup_v2_candidates(
+    cgroup_v2: Path | None,
+    proc_cgroup: Path,
+    cgroup_root: Path,
+) -> list[Path]:
+    if cgroup_v2 is not None:
+        return [cgroup_v2]
+    candidates: list[Path] = []
+    try:
+        for line in proc_cgroup.read_text(encoding="utf-8").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
+                rel = parts[2].strip().lstrip("/")
+                cur = cgroup_root / rel if rel else cgroup_root
+                while True:
+                    candidates.append(cur / "cpu.max")
+                    if cur == cgroup_root or cur.parent == cur:
+                        break
+                    cur = cur.parent
+                break
+    except OSError:
+        pass
+    root_max = cgroup_root / "cpu.max"
+    if root_max not in candidates:
+        candidates.append(root_max)
+    return candidates
+
+
 def effective_cpus(
-    cgroup_v2: Path = Path("/sys/fs/cgroup/cpu.max"),
+    cgroup_v2: Path | None = None,
     cgroup_v1_quota: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
     cgroup_v1_period: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> int:
     """Return usable CPU core count, respecting container cgroup quotas and MGS_THREADS."""
     raw = (os.getenv("MGS_THREADS") or "").strip()
@@ -135,15 +165,19 @@ def effective_cpus(
         cpus = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         cpus = os.cpu_count() or 1
-    try:
-        parts = cgroup_v2.read_text(encoding="utf-8").split()
-        if len(parts) >= 2 and parts[0] != "max":
-            quota, period = int(parts[0]), int(parts[1])
-            if quota > 0 and period > 0:
-                cpus = min(cpus, max(1, quota // period))
-                return max(1, cpus)
-    except (OSError, ValueError):
-        pass
+    v2_bounded = False
+    for path in _cgroup_v2_candidates(cgroup_v2, proc_cgroup, cgroup_root):
+        try:
+            parts = path.read_text(encoding="utf-8").split()
+            if len(parts) >= 2 and parts[0] != "max":
+                quota, period = int(parts[0]), int(parts[1])
+                if quota > 0 and period > 0:
+                    cpus = min(cpus, max(1, quota // period))
+                    v2_bounded = True
+        except (OSError, ValueError):
+            continue
+    if v2_bounded:
+        return max(1, cpus)
     try:
         quota = int(cgroup_v1_quota.read_text(encoding="utf-8").strip())
         period = int(cgroup_v1_period.read_text(encoding="utf-8").strip())
@@ -164,7 +198,7 @@ def thread_env(threads: int) -> dict[str, str]:
     return env
 
 
-@functools.lru_cache(maxsize=8)
+@functools.lru_cache(maxsize=16)
 def colmap_command_flags(subcommand: str) -> frozenset[str]:
     """Return the set of --Section.option flags supported by `colmap <subcommand>`."""
     if not shutil.which("colmap"):
@@ -178,6 +212,8 @@ def colmap_command_flags(subcommand: str) -> frozenset[str]:
             timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    if proc.returncode != 0:
         return frozenset()
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     return frozenset(re.findall(r"--[A-Za-z0-9_]+\.[A-Za-z0-9_]+", text))
@@ -216,6 +252,12 @@ def mapper_options(threads: int) -> tuple[str, list[str]]:
         flags = colmap_command_flags("global_mapper")
         if not flags:
             raise ValueError("当前 COLMAP 版本不支持 global_mapper")
+        if (
+            ba_gpu == "1"
+            and "--GlobalMapper.ba_ceres_use_gpu" not in flags
+            and "--GlobalMapper.gp_use_gpu" not in flags
+        ):
+            raise ValueError("当前 COLMAP 的 global_mapper 不支持 GPU 光束平差")
         opts: list[str] = []
         if "--GlobalMapper.num_threads" in flags:
             opts.extend(["--GlobalMapper.num_threads", str(threads)])
@@ -226,9 +268,11 @@ def mapper_options(threads: int) -> tuple[str, list[str]]:
         return "global_mapper", opts
 
     flags = colmap_command_flags("mapper")
+    if ba_gpu == "1" and "--Mapper.ba_use_gpu" not in flags:
+        raise ValueError("当前 COLMAP 版本不支持 --Mapper.ba_use_gpu")
     opts = ["--Mapper.num_threads", str(threads)]
-    if "--Mapper.ba_use_gpu" in flags and use_gpu:
-        opts.extend(["--Mapper.ba_use_gpu", "1"])
+    if "--Mapper.ba_use_gpu" in flags:
+        opts.extend(["--Mapper.ba_use_gpu", "1" if use_gpu else "0"])
     if "--Mapper.ba_global_ignore_redundant_points3D" in flags:
         opts.extend(["--Mapper.ba_global_ignore_redundant_points3D", "1"])
     return "mapper", opts
@@ -499,9 +543,12 @@ WIDE_SIFT = [
 WIDE_RETRY = 0.95
 
 
-def match_features(db, images, *, single_camera=True, matcher="exhaustive", wide=False):
+def match_features(
+    db, images, *, single_camera=True, matcher="exhaustive", wide=False, threads=None
+):
     if matcher not in ("exhaustive", "sequential"):
         raise ValueError("无效的匹配器")
+    threads = effective_cpus() if threads is None else max(1, int(threads))
     # Sharing intrinsics across same-sized frames and matching all pairs avoids
     # loop-closure drift without requiring an external vocabulary tree.
     args = [
@@ -514,14 +561,21 @@ def match_features(db, images, *, single_camera=True, matcher="exhaustive", wide
         "--ImageReader.camera_model",
         "SIMPLE_RADIAL",
     ]
+    if "--FeatureExtraction.num_threads" in colmap_command_flags("feature_extractor"):
+        args.extend(["--FeatureExtraction.num_threads", str(threads)])
     if single_camera:
         args.extend(["--ImageReader.single_camera", "1"])
     if wide:
         args.extend(WIDE_SIFT)
-    env = thread_env(effective_cpus())
+    env = thread_env(threads)
     run(*args, env=env)
-    guided = ["--FeatureMatching.guided_matching", "1"] if wide else []
-    run("colmap", f"{matcher}_matcher", "--database_path", db, *guided, env=env)
+    matcher_cmd = f"{matcher}_matcher"
+    matcher_args = ["colmap", matcher_cmd, "--database_path", db]
+    if "--FeatureMatching.num_threads" in colmap_command_flags(matcher_cmd):
+        matcher_args.extend(["--FeatureMatching.num_threads", str(threads)])
+    if wide:
+        matcher_args.extend(["--FeatureMatching.guided_matching", "1"])
+    run(*matcher_args, env=env)
 
 
 def model_size(model):
@@ -537,7 +591,9 @@ def solve_poses(root, images, *, single_camera, matcher, wide):
     sparse = root / f"sparse{suffix}"
     sparse.mkdir()
     threads = effective_cpus()
-    match_features(db, images, single_camera=single_camera, matcher=matcher, wide=wide)
+    match_features(
+        db, images, single_camera=single_camera, matcher=matcher, wide=wide, threads=threads
+    )
     subcommand, opts = mapper_options(threads)
     run(
         "colmap",
