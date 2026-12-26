@@ -546,6 +546,86 @@ def test_register_views_retries_with_wide_sift(tmp_path, monkeypatch):
         pipeline.register_views(tmp_path / "d", tmp_path, 80, **options)
 
 
+def test_effective_cpus_and_colmap_mapper_gpu_tuning(tmp_path, monkeypatch):
+    from worker import pipeline
+
+    # Respect cgroup v2 CPU quota so containers never spawn host-wide threads (e.g. 128 on 14 vCPU)
+    monkeypatch.delenv("MGS_THREADS", raising=False)
+    cg2 = tmp_path / "cpu.max"
+    cg2.write_text("1400000 100000\n")
+    monkeypatch.setattr(pipeline.os, "sched_getaffinity", lambda _pid: set(range(128)), raising=False)
+    assert pipeline.effective_cpus(cgroup_v2=cg2, cgroup_v1_quota=tmp_path / "none", cgroup_v1_period=tmp_path / "none") == 14
+
+    # MGS_THREADS overrides cgroup detection; invalid values raise ValueError
+    monkeypatch.setenv("MGS_THREADS", "6")
+    assert pipeline.effective_cpus(cgroup_v2=cg2) == 6
+    monkeypatch.setenv("MGS_THREADS", "0")
+    with pytest.raises(ValueError):
+        pipeline.effective_cpus(cgroup_v2=cg2)
+    monkeypatch.delenv("MGS_THREADS", raising=False)
+
+    # Incremental mapper enables GPU BA + redundant 3D point pruning when COLMAP & CUDA GPU support them
+    monkeypatch.delenv("MGS_MAPPER", raising=False)
+    monkeypatch.delenv("MGS_BA_GPU", raising=False)
+    monkeypatch.setattr(pipeline, "has_cuda_gpu", lambda: True)
+    monkeypatch.setattr(
+        pipeline,
+        "colmap_command_flags",
+        lambda sub: frozenset(
+            {
+                "--Mapper.num_threads",
+                "--Mapper.ba_use_gpu",
+                "--Mapper.ba_global_ignore_redundant_points3D",
+            }
+            if sub == "mapper"
+            else {
+                "--GlobalMapper.num_threads",
+                "--GlobalMapper.gp_use_gpu",
+                "--GlobalMapper.ba_ceres_use_gpu",
+            }
+        ),
+    )
+    sub, opts = pipeline.mapper_options(14)
+    assert sub == "mapper"
+    assert opts == [
+        "--Mapper.num_threads",
+        "14",
+        "--Mapper.ba_use_gpu",
+        "1",
+        "--Mapper.ba_global_ignore_redundant_points3D",
+        "1",
+    ]
+
+    # MGS_BA_GPU=0 disables GPU BA while keeping thread cap
+    monkeypatch.setenv("MGS_BA_GPU", "0")
+    sub, opts = pipeline.mapper_options(8)
+    assert "--Mapper.ba_use_gpu" not in opts
+    assert opts[:2] == ["--Mapper.num_threads", "8"]
+
+    # MGS_MAPPER=global selects COLMAP 4.2 global_mapper with GPU positioning & GPU Ceres BA
+    monkeypatch.setenv("MGS_MAPPER", "global")
+    monkeypatch.setenv("MGS_BA_GPU", "1")
+    sub, opts = pipeline.mapper_options(14)
+    assert sub == "global_mapper"
+    assert opts == [
+        "--GlobalMapper.num_threads",
+        "14",
+        "--GlobalMapper.gp_use_gpu",
+        "1",
+        "--GlobalMapper.ba_ceres_use_gpu",
+        "1",
+    ]
+
+    # Invalid MGS_MAPPER / MGS_BA_GPU fail cleanly
+    monkeypatch.setenv("MGS_MAPPER", "bogus")
+    with pytest.raises(ValueError):
+        pipeline.mapper_options(14)
+    monkeypatch.setenv("MGS_MAPPER", "incremental")
+    monkeypatch.setenv("MGS_BA_GPU", "maybe")
+    with pytest.raises(ValueError):
+        pipeline.mapper_options(14)
+
+
 def test_package_encodes_on_configured_device(tmp_path, monkeypatch):
     from worker import pipeline
 

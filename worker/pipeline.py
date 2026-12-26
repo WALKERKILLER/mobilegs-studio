@@ -1,5 +1,6 @@
 """Select views, solve camera poses, optimize Gaussians and publish viewer assets."""
 
+import functools
 import json
 import os
 import re
@@ -115,13 +116,132 @@ def check_cancel():
         raise InterruptedError("任务已取消")
 
 
-def run(*args, timeout=7200, cwd=None, watch=None):
+def effective_cpus(
+    cgroup_v2: Path = Path("/sys/fs/cgroup/cpu.max"),
+    cgroup_v1_quota: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+    cgroup_v1_period: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+) -> int:
+    """Return usable CPU core count, respecting container cgroup quotas and MGS_THREADS."""
+    raw = (os.getenv("MGS_THREADS") or "").strip()
+    if raw:
+        try:
+            count = int(raw)
+        except ValueError as exc:
+            raise ValueError("无效的 MGS_THREADS 设置，必须为正整数") from exc
+        if count <= 0:
+            raise ValueError("无效的 MGS_THREADS 设置，必须为正整数")
+        return count
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    try:
+        parts = cgroup_v2.read_text(encoding="utf-8").split()
+        if len(parts) >= 2 and parts[0] != "max":
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                cpus = min(cpus, max(1, quota // period))
+                return max(1, cpus)
+    except (OSError, ValueError):
+        pass
+    try:
+        quota = int(cgroup_v1_quota.read_text(encoding="utf-8").strip())
+        period = int(cgroup_v1_period.read_text(encoding="utf-8").strip())
+        if quota > 0 and period > 0:
+            cpus = min(cpus, max(1, quota // period))
+    except (OSError, ValueError):
+        pass
+    return max(1, cpus)
+
+
+def thread_env(threads: int) -> dict[str, str]:
+    """Build subprocess environment capping OpenMP/BLAS thread pools to container quota."""
+    env = os.environ.copy()
+    val = str(max(1, threads))
+    env["OMP_NUM_THREADS"] = val
+    env["OPENBLAS_NUM_THREADS"] = val
+    env["MKL_NUM_THREADS"] = val
+    return env
+
+
+@functools.lru_cache(maxsize=8)
+def colmap_command_flags(subcommand: str) -> frozenset[str]:
+    """Return the set of --Section.option flags supported by `colmap <subcommand>`."""
+    if not shutil.which("colmap"):
+        return frozenset()
+    try:
+        proc = subprocess.run(
+            ["colmap", subcommand, "--help"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return frozenset(re.findall(r"--[A-Za-z0-9_]+\.[A-Za-z0-9_]+", text))
+
+
+@functools.lru_cache(maxsize=1)
+def has_cuda_gpu() -> bool:
+    """Return True when nvidia-smi reports at least one CUDA GPU."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return False
+    try:
+        proc = subprocess.run(
+            [smi, "-L"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and "GPU " in (proc.stdout or "")
+
+
+def mapper_options(threads: int) -> tuple[str, list[str]]:
+    """Choose COLMAP mapper subcommand and hardware-tuned flags for SfM."""
+    mapper = (os.getenv("MGS_MAPPER") or "incremental").strip().lower()
+    if mapper not in ("incremental", "global"):
+        raise ValueError("无效的 MGS_MAPPER 设置，请使用 incremental 或 global")
+    ba_gpu = (os.getenv("MGS_BA_GPU") or "auto").strip().lower()
+    if ba_gpu not in ("auto", "0", "1"):
+        raise ValueError("无效的 MGS_BA_GPU 设置，请使用 auto、1 或 0")
+    use_gpu = ba_gpu == "1" or (ba_gpu == "auto" and has_cuda_gpu())
+
+    if mapper == "global":
+        flags = colmap_command_flags("global_mapper")
+        if not flags:
+            raise ValueError("当前 COLMAP 版本不支持 global_mapper")
+        opts: list[str] = []
+        if "--GlobalMapper.num_threads" in flags:
+            opts.extend(["--GlobalMapper.num_threads", str(threads)])
+        if "--GlobalMapper.gp_use_gpu" in flags:
+            opts.extend(["--GlobalMapper.gp_use_gpu", "1" if use_gpu else "0"])
+        if "--GlobalMapper.ba_ceres_use_gpu" in flags:
+            opts.extend(["--GlobalMapper.ba_ceres_use_gpu", "1" if use_gpu else "0"])
+        return "global_mapper", opts
+
+    flags = colmap_command_flags("mapper")
+    opts = ["--Mapper.num_threads", str(threads)]
+    if "--Mapper.ba_use_gpu" in flags and use_gpu:
+        opts.extend(["--Mapper.ba_use_gpu", "1"])
+    if "--Mapper.ba_global_ignore_redundant_points3D" in flags:
+        opts.extend(["--Mapper.ba_global_ignore_redundant_points3D", "1"])
+    return "mapper", opts
+
+
+def run(*args, timeout=7200, cwd=None, watch=None, env=None):
     """Run a tool to completion; `watch` is polled about twice a second while it runs."""
     check_cancel()
     deadline = time.monotonic() + timeout
     with subprocess.Popen(
         list(map(str, args)),
         cwd=cwd,
+        env=env,
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -398,9 +518,10 @@ def match_features(db, images, *, single_camera=True, matcher="exhaustive", wide
         args.extend(["--ImageReader.single_camera", "1"])
     if wide:
         args.extend(WIDE_SIFT)
-    run(*args)
+    env = thread_env(effective_cpus())
+    run(*args, env=env)
     guided = ["--FeatureMatching.guided_matching", "1"] if wide else []
-    run("colmap", f"{matcher}_matcher", "--database_path", db, *guided)
+    run("colmap", f"{matcher}_matcher", "--database_path", db, *guided, env=env)
 
 
 def model_size(model):
@@ -415,16 +536,20 @@ def solve_poses(root, images, *, single_camera, matcher, wide):
     db = root / f"cameras{suffix}.db"
     sparse = root / f"sparse{suffix}"
     sparse.mkdir()
+    threads = effective_cpus()
     match_features(db, images, single_camera=single_camera, matcher=matcher, wide=wide)
+    subcommand, opts = mapper_options(threads)
     run(
         "colmap",
-        "mapper",
+        subcommand,
         "--database_path",
         db,
         "--image_path",
         images,
+        *opts,
         "--output_path",
         sparse,
+        env=thread_env(threads),
     )
     return db, list(sparse.glob("*/images.bin"))
 
